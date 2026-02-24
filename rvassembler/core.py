@@ -162,13 +162,13 @@ class Macro:
 # Assembler
 # ---------------------------------------------------------------------------
 
-class Assembler:
+class RvAssembler:
     """
     Two-pass RISC-V RV32IMC assembler.
 
     Usage::
 
-        asm = Assembler()
+        asm = RvAssembler()
         asm.assemble_file('program.s')
         asm.write_elf('program.o')
         asm.write_binary('program.bin')

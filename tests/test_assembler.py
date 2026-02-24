@@ -21,14 +21,14 @@ import unittest
 # Make sure we can import from repo root
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from assembler import Assembler, AssemblerError
-from assembler.instructions import (
+from rvassembler import RvAssembler, AssemblerError
+from rvassembler.instructions import (
     encode_r, encode_i, encode_s, encode_b, encode_u, encode_j,
     encode_instruction, OPCODES, R_TYPE, I_TYPE, B_TYPE, U_TYPE,
     parse_fence_operand,
 )
-from assembler.pseudo import expand_pseudo, is_pseudo, pseudo_size, _hi20, _lo12
-from assembler.output import write_binary, write_memh, write_memb, write_ihex
+from rvassembler.pseudo import expand_pseudo, is_pseudo, pseudo_size, _hi20, _lo12
+from rvassembler.output import write_binary, write_memh, write_memb, write_ihex
 
 
 # ---------------------------------------------------------------------------
@@ -37,14 +37,14 @@ from assembler.output import write_binary, write_memh, write_memb, write_ihex
 
 def asm(source):
     """Assemble a source string and return the .text section bytes."""
-    a = Assembler()
+    a = RvAssembler()
     a.assemble_string(source)
     return bytes(a._sections['.text'].data)
 
 
 def asm_data(source):
     """Assemble a source string and return the .data section bytes."""
-    a = Assembler()
+    a = RvAssembler()
     a.assemble_string(source)
     return bytes(a._sections['.data'].data)
 
@@ -272,10 +272,10 @@ class TestPseudoInstructions(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 class TestAssemblerBasic(unittest.TestCase):
-    """Integration tests using the Assembler class."""
+    """Integration tests using the RvAssembler class."""
 
     def test_empty_source(self):
-        a = Assembler()
+        a = RvAssembler()
         a.assemble_string('')
         self.assertEqual(bytes(a._sections['.text'].data), b'')
 
@@ -503,7 +503,7 @@ class TestDirectives(unittest.TestCase):
         self.assertEqual((w >> 20) & 0xFFF, 42)
 
     def test_global_directive(self):
-        a = Assembler()
+        a = RvAssembler()
         a.assemble_string('''
         .global my_func
 my_func:
@@ -513,7 +513,7 @@ my_func:
         self.assertTrue(a._symbols['my_func'].is_global)
 
     def test_section_switching(self):
-        a = Assembler()
+        a = RvAssembler()
         a.assemble_string('''
         .text
         addi a0, zero, 1
@@ -528,7 +528,7 @@ my_func:
         self.assertEqual(data, b'\xEF\xBE\xAD\xDE')
 
     def test_org_directive(self):
-        a = Assembler()
+        a = RvAssembler()
         a.assemble_string('''
         .data
         .byte 0xAA
@@ -599,7 +599,7 @@ my_func:
             f.write(b'\x01\x02\x03\x04')
             tmp_path = f.name
         try:
-            a = Assembler()
+            a = RvAssembler()
             a._include_dirs.insert(0, os.path.dirname(tmp_path))
             a.assemble_string(f'''
         .data
@@ -618,7 +618,7 @@ my_func:
             f.write('addi a0, zero, 99\n')
             tmp_path = f.name
         try:
-            a = Assembler()
+            a = RvAssembler()
             a.assemble_string(f'.include "{tmp_path}"\n')
             result = bytes(a._sections['.text'].data)
             w = struct.unpack_from('<I', result)[0]
@@ -725,7 +725,7 @@ class TestOutputFormats(unittest.TestCase):
             os.unlink(path)
 
     def test_assembler_write_binary(self):
-        a = Assembler()
+        a = RvAssembler()
         a.assemble_string('nop')
         with tempfile.NamedTemporaryFile(suffix='.bin', delete=False) as f:
             path = f.name
@@ -738,7 +738,7 @@ class TestOutputFormats(unittest.TestCase):
             os.unlink(path)
 
     def test_assembler_write_memh(self):
-        a = Assembler()
+        a = RvAssembler()
         a.assemble_string('nop')
         with tempfile.NamedTemporaryFile(
             suffix='.mem', mode='w', delete=False
@@ -762,7 +762,7 @@ class TestELFOutput(unittest.TestCase):
     ELF_MAGIC = b'\x7fELF'
 
     def test_elf_has_magic(self):
-        a = Assembler()
+        a = RvAssembler()
         a.assemble_string('nop\nret\n')
         with tempfile.NamedTemporaryFile(suffix='.o', delete=False) as f:
             path = f.name
@@ -775,7 +775,7 @@ class TestELFOutput(unittest.TestCase):
             os.unlink(path)
 
     def test_elf_class_and_endian(self):
-        a = Assembler()
+        a = RvAssembler()
         a.assemble_string('nop')
         with tempfile.NamedTemporaryFile(suffix='.o', delete=False) as f:
             path = f.name
@@ -789,7 +789,7 @@ class TestELFOutput(unittest.TestCase):
             os.unlink(path)
 
     def test_elf_machine_riscv(self):
-        a = Assembler()
+        a = RvAssembler()
         a.assemble_string('nop')
         with tempfile.NamedTemporaryFile(suffix='.o', delete=False) as f:
             path = f.name
@@ -803,7 +803,7 @@ class TestELFOutput(unittest.TestCase):
             os.unlink(path)
 
     def test_elf_type_relocatable(self):
-        a = Assembler()
+        a = RvAssembler()
         a.assemble_string('nop')
         with tempfile.NamedTemporaryFile(suffix='.o', delete=False) as f:
             path = f.name
@@ -817,7 +817,7 @@ class TestELFOutput(unittest.TestCase):
             os.unlink(path)
 
     def test_elf_global_symbol_present(self):
-        a = Assembler()
+        a = RvAssembler()
         a.assemble_string('''
         .global my_func
 my_func:
@@ -844,7 +844,7 @@ my_func:
 class TestSymbolTable(unittest.TestCase):
 
     def test_local_label(self):
-        a = Assembler()
+        a = RvAssembler()
         a.assemble_string('''
 label1:
         nop
@@ -857,13 +857,13 @@ label2:
         self.assertEqual(a._symbols['label2'].value, 4)
 
     def test_equ_creates_symbol(self):
-        a = Assembler()
+        a = RvAssembler()
         a.assemble_string('.equ FOO, 0x1234\n')
         self.assertIn('FOO', a._symbols)
         self.assertEqual(a._symbols['FOO'].value, 0x1234)
 
     def test_global_flag(self):
-        a = Assembler()
+        a = RvAssembler()
         a.assemble_string('''
         .global exported
 exported:
@@ -872,7 +872,7 @@ exported:
         self.assertTrue(a._symbols['exported'].is_global)
 
     def test_data_label(self):
-        a = Assembler()
+        a = RvAssembler()
         a.assemble_string('''
         .data
 data_start:
@@ -915,7 +915,7 @@ class TestSampleFiles(unittest.TestCase):
         path = os.path.join(self.SAMPLES_DIR, 'minimal.s')
         if not os.path.exists(path):
             self.skipTest('minimal.s not found')
-        a = Assembler()
+        a = RvAssembler()
         a.assemble_file(path)
         self.assertGreater(len(a._sections['.text'].data), 0)
 
@@ -923,7 +923,7 @@ class TestSampleFiles(unittest.TestCase):
         path = os.path.join(self.SAMPLES_DIR, 'hello.s')
         if not os.path.exists(path):
             self.skipTest('hello.s not found')
-        a = Assembler()
+        a = RvAssembler()
         # hello.s uses %hi()/%lo() which are GNU-style, skip if it fails
         try:
             a.assemble_file(path)
@@ -934,7 +934,7 @@ class TestSampleFiles(unittest.TestCase):
         path = os.path.join(self.SAMPLES_DIR, 'minimal.s')
         if not os.path.exists(path):
             self.skipTest('minimal.s not found')
-        a = Assembler()
+        a = RvAssembler()
         a.assemble_file(path)
 
         with tempfile.TemporaryDirectory() as tmpdir:

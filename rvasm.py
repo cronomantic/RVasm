@@ -96,13 +96,13 @@ def main():
 
     # Import here so argument parsing errors print cleanly
     try:
-        from assembler import Assembler, AssemblerError
+        from rvassembler import RvAssembler, AssemblerError
     except ImportError:
-        print('Error: assembler package not found. Make sure PLY is installed.', file=sys.stderr)
+        print('Error: rvassembler package not found. Make sure PLY is installed.', file=sys.stderr)
         print('  pip install ply', file=sys.stderr)
         sys.exit(1)
 
-    asm = Assembler(base_address=args.base_address)
+    asm = RvAssembler(base_address=args.base_address)
 
     try:
         asm.assemble_file(args.input)
