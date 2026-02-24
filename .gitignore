@@ -1,0 +1,25 @@
+# Python cache files
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyo
+
+# PLY generated files
+parser.out
+parsetab.py
+
+# Distribution / packaging
+dist/
+build/
+*.egg-info/
+
+# pytest cache
+.pytest_cache/
+
+# Test output files
+*.o
+*.bin
+*.mem
+*.memb
+*.hex
+!tests/samples/
