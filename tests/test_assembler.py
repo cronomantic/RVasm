@@ -21,7 +21,7 @@ import unittest
 # Make sure we can import from repo root
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from rvassembler import RvAssembler, AssemblerError
+from rvassembler import RvAssembler, RvAssemblerError
 from rvassembler.instructions import (
     encode_r, encode_i, encode_s, encode_b, encode_u, encode_j,
     encode_instruction, OPCODES, R_TYPE, I_TYPE, B_TYPE, U_TYPE,
@@ -889,13 +889,13 @@ data_start:
 class TestErrorHandling(unittest.TestCase):
 
     def test_undefined_label(self):
-        with self.assertRaises(AssemblerError):
+        with self.assertRaises(RvAssemblerError):
             asm('jal ra, undefined_label')
 
     def test_assembler_error_message(self):
         try:
             asm('jal ra, undefined_label')
-        except AssemblerError as e:
+        except RvAssemblerError as e:
             self.assertIn('undefined_label', str(e).lower())
 
     def test_imm_out_of_range(self):
@@ -927,7 +927,7 @@ class TestSampleFiles(unittest.TestCase):
         # hello.s uses %hi()/%lo() which are GNU-style, skip if it fails
         try:
             a.assemble_file(path)
-        except AssemblerError:
+        except RvAssemblerError:
             pass  # Some features may not be fully tested yet
 
     def test_all_outputs_from_minimal(self):

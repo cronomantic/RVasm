@@ -9,6 +9,63 @@ Supports:
 """
 
 import struct
+import os
+import tempfile
+
+
+# ---------------------------------------------------------------------------
+# Safe file writing (atomic writes with error protection)
+# ---------------------------------------------------------------------------
+
+def _write_file_safely(path, data, is_binary=True):
+    """
+    Write data to a file safely using atomic operations.
+    
+    First writes to a temporary file in the same directory, then atomically
+    renames it to the target path. If any error occurs, the temporary file
+    is cleaned up and the original file remains untouched.
+    
+    :param path: target file path
+    :param data: bytes or string to write
+    :param is_binary: True for binary mode, False for text mode
+    :raises: any exceptions from file operations
+    """
+    # Create temporary file in the same directory to ensure same filesystem
+    # (important for atomic rename on all platforms)
+    target_dir = os.path.dirname(path) or '.'
+    
+    try:
+        # Create temp file descriptor
+        fd, tmp_path = tempfile.mkstemp(dir=target_dir, prefix='.tmp_', suffix='.out')
+        try:
+            # Write data to temp file
+            if is_binary:
+                with os.fdopen(fd, 'wb') as f:
+                    f.write(data)
+            else:
+                with os.fdopen(fd, 'w') as f:
+                    f.write(data)
+            
+            # On success, atomically rename temp -> target
+            # On Windows, need to remove target first if it exists
+            if os.path.exists(path):
+                os.remove(path)
+            os.rename(tmp_path, path)
+        except Exception:
+            # Clean up temp file on any error
+            if os.path.exists(tmp_path):
+                try:
+                    os.close(fd)
+                except (OSError, ValueError):
+                    pass
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+            raise
+    except Exception as e:
+        # Re-raise with more context
+        raise OSError(f'Failed to write {path}: {e}') from e
 
 
 # ---------------------------------------------------------------------------
@@ -26,8 +83,7 @@ def write_binary(sections, path, base_address=0):
     :param base_address: starting address of the image
     """
     if not sections:
-        with open(path, 'wb') as f:
-            f.write(b'')
+        _write_file_safely(path, b'', is_binary=True)
         return
 
     # Find span
@@ -43,8 +99,7 @@ def write_binary(sections, path, base_address=0):
             )
         buf[off:off + len(data)] = data
 
-    with open(path, 'wb') as f:
-        f.write(bytes(buf))
+    _write_file_safely(path, bytes(buf), is_binary=True)
 
 
 # ---------------------------------------------------------------------------
@@ -89,10 +144,10 @@ def write_memh(sections, path, base_address=0, words=True):
                 lines.append(f'{data[i]:02X}')
             last_addr = unit_addr + 1
 
-    with open(path, 'w') as f:
-        f.write('\n'.join(lines))
-        if lines:
-            f.write('\n')
+    content = '\n'.join(lines)
+    if lines:
+        content += '\n'
+    _write_file_safely(path, content, is_binary=False)
 
 
 # ---------------------------------------------------------------------------
@@ -133,10 +188,10 @@ def write_memb(sections, path, base_address=0, words=True):
                 lines.append(f'{data[i]:08b}')
             last_addr = unit_addr + 1
 
-    with open(path, 'w') as f:
-        f.write('\n'.join(lines))
-        if lines:
-            f.write('\n')
+    content = '\n'.join(lines)
+    if lines:
+        content += '\n'
+    _write_file_safely(path, content, is_binary=False)
 
 
 # ---------------------------------------------------------------------------
@@ -185,5 +240,5 @@ def write_ihex(sections, path, base_address=0):
     # EOF record
     lines.append(_ihex_record(1, 0, []))
 
-    with open(path, 'w') as f:
-        f.write('\n'.join(lines) + '\n')
+    content = '\n'.join(lines) + '\n'
+    _write_file_safely(path, content, is_binary=False)

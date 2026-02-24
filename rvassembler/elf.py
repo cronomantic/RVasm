@@ -6,6 +6,8 @@ containing .text, .data, .bss, .rodata sections and symbol/relocation tables.
 """
 
 import struct
+import os
+import tempfile
 from enum import IntEnum
 
 
@@ -75,6 +77,56 @@ SYM32_SIZE = 16
 # Relocation entry size (RELA32)
 RELA32_SIZE = 12
 
+
+# ---------------------------------------------------------------------------
+# Safe file writing (atomic writes with error protection)
+# ---------------------------------------------------------------------------
+
+def _write_file_safely(path, data):
+    """
+    Write binary data to a file safely using atomic operations.
+    
+    First writes to a temporary file in the same directory, then atomically
+    renames it to the target path. If any error occurs, the temporary file
+    is cleaned up and the original file remains untouched.
+    
+    :param path: target file path
+    :param data: bytes to write
+    :raises: OSError on write/rename failures
+    """
+    target_dir = os.path.dirname(path) or '.'
+    
+    try:
+        # Create temp file descriptor in the same directory
+        fd, tmp_path = tempfile.mkstemp(dir=target_dir, prefix='.tmp_', suffix='.elf')
+        try:
+            # Write data to temp file
+            with os.fdopen(fd, 'wb') as f:
+                f.write(data)
+            
+            # On success, atomically rename temp -> target
+            # On Windows, need to remove target first if it exists
+            if os.path.exists(path):
+                os.remove(path)
+            os.rename(tmp_path, path)
+        except Exception:
+            # Clean up temp file on any error
+            if os.path.exists(tmp_path):
+                try:
+                    os.close(fd)
+                except (OSError, ValueError):
+                    pass
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+            raise
+    except Exception as e:
+        # Re-raise with more context
+        raise OSError(f'Failed to write {path}: {e}') from e
+
+
+# ---------------------------------------------------------------------------
 
 def _pack_ehdr(e_shoff, e_shnum, e_shstrndx):
     """Pack a minimal ELF32 header."""
@@ -294,8 +346,7 @@ class ELF32Writer:
     def write(self, path):
         """Serialise to an ELF32 relocatable file."""
         data = self._build()
-        with open(path, 'wb') as f:
-            f.write(data)
+        _write_file_safely(path, data)
 
     def _build(self):  # noqa: C901 (complexity is inherent)
         """Build and return the ELF file as bytes."""

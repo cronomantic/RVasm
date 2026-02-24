@@ -34,7 +34,7 @@ from .elf import (
 from .output import write_binary, write_memh, write_memb, write_ihex
 
 
-class AssemblerError(Exception):
+class RvAssemblerError(Exception):
     """Error raised during assembly with optional source location."""
     def __init__(self, message, filename=None, lineno=None):
         self.filename = filename
@@ -228,18 +228,18 @@ class RvAssembler:
             with open(path, 'r', encoding='utf-8', errors='replace') as f:
                 source = f.read()
         except OSError as e:
-            raise AssemblerError(str(e))
+            raise RvAssemblerError(str(e))
         self._filename = path
         self._assemble(source, path)
         if self._errors:
-            raise AssemblerError('\n'.join(self._errors))
+            raise RvAssemblerError('\n'.join(self._errors))
 
     def assemble_string(self, source, filename='<string>'):
         """Assemble from a string (useful for testing)."""
         self._filename = filename
         self._assemble(source, filename)
         if self._errors:
-            raise AssemblerError('\n'.join(self._errors))
+            raise RvAssemblerError('\n'.join(self._errors))
 
     # ------------------------------------------------------------------
     # Output helpers
@@ -254,20 +254,44 @@ class RvAssembler:
         return result
 
     def write_binary(self, path, base_address=None):
-        ba = base_address if base_address is not None else self._base_address
-        write_binary(self._get_sections_list(), path, ba)
+        """Write .text and .data sections to a flat binary file."""
+        try:
+            ba = base_address if base_address is not None else self._base_address
+            write_binary(self._get_sections_list(), path, ba)
+        except (IOError, OSError) as e:
+            raise RvAssemblerError(f'Failed to write binary file {path}: {e}')
+        except Exception as e:
+            raise RvAssemblerError(f'Error writing binary file {path}: {e}')
 
     def write_memh(self, path, base_address=None, words=True):
-        ba = base_address if base_address is not None else self._base_address
-        write_memh(self._get_sections_list(), path, ba, words)
+        """Write sections in Verilog $readmemh format (hexadecimal)."""
+        try:
+            ba = base_address if base_address is not None else self._base_address
+            write_memh(self._get_sections_list(), path, ba, words)
+        except (IOError, OSError) as e:
+            raise RvAssemblerError(f'Failed to write memh file {path}: {e}')
+        except Exception as e:
+            raise RvAssemblerError(f'Error writing memh file {path}: {e}')
 
     def write_memb(self, path, base_address=None, words=True):
-        ba = base_address if base_address is not None else self._base_address
-        write_memb(self._get_sections_list(), path, ba, words)
+        """Write sections in Verilog $readmemb format (binary)."""
+        try:
+            ba = base_address if base_address is not None else self._base_address
+            write_memb(self._get_sections_list(), path, ba, words)
+        except (IOError, OSError) as e:
+            raise RvAssemblerError(f'Failed to write memb file {path}: {e}')
+        except Exception as e:
+            raise RvAssemblerError(f'Error writing memb file {path}: {e}')
 
     def write_ihex(self, path, base_address=None):
-        ba = base_address if base_address is not None else self._base_address
-        write_ihex(self._get_sections_list(), path, ba)
+        """Write sections in Intel HEX format."""
+        try:
+            ba = base_address if base_address is not None else self._base_address
+            write_ihex(self._get_sections_list(), path, ba)
+        except (IOError, OSError) as e:
+            raise RvAssemblerError(f'Failed to write Intel HEX file {path}: {e}')
+        except Exception as e:
+            raise RvAssemblerError(f'Error writing Intel HEX file {path}: {e}')
 
     def write_elf(self, path):
         writer = ELF32Writer()
@@ -306,7 +330,12 @@ class RvAssembler:
             writer.add_reloc(rel.section, rel.offset, rel.sym_name,
                              rel.reloc_type, rel.addend)
 
-        writer.write(path)
+        try:
+            writer.write(path)
+        except (IOError, OSError) as e:
+            raise RvAssemblerError(f'Failed to write ELF file {path}: {e}')
+        except Exception as e:
+            raise RvAssemblerError(f'Error writing ELF file {path}: {e}')
 
     # ------------------------------------------------------------------
     # Main assembly entry
@@ -342,7 +371,7 @@ class RvAssembler:
         logical source lines after include/macro expansion.
         """
         if depth > 16:
-            raise AssemblerError('Maximum include depth exceeded', filename)
+            raise RvAssemblerError('Maximum include depth exceeded', filename)
 
         raw_lines = source.splitlines()
         result = []
@@ -460,7 +489,7 @@ class RvAssembler:
             self._lineno = lineno
             try:
                 self._pass1_line(line)
-            except AssemblerError as e:
+            except RvAssemblerError as e:
                 self._errors.append(str(e))
             except Exception as e:
                 self._errors.append(f'{filename}:{lineno}: {e}')
@@ -650,7 +679,7 @@ class RvAssembler:
             self._lineno = lineno
             try:
                 self._pass2_line(line)
-            except AssemblerError as e:
+            except RvAssemblerError as e:
                 self._errors.append(str(e))
             except Exception as e:
                 self._errors.append(f'{filename}:{lineno}: {e}')
@@ -959,11 +988,36 @@ class RvAssembler:
         """
         Expand tokens, converting 'imm ( reg )' triples into [reg, imm] pairs
         suitable for memory instructions, or keep as-is for others.
+        Also handles %hi(expr) and %lo(expr) operators.
         """
         result = []
         i = 0
         while i < len(tokens_list):
             t = tokens_list[i]
+            
+            # Check for %hi(...) or %lo(...) pattern: '%hi'/'%lo', '(', expr, ')'
+            if (isinstance(t, str) and t.lower() in ('%hi', '%lo') and
+                    i + 3 < len(tokens_list) and
+                    tokens_list[i + 1] == '('):
+                # Find matching closing paren
+                paren_count = 1
+                j = i + 2
+                while j < len(tokens_list) and paren_count > 0:
+                    if tokens_list[j] == '(':
+                        paren_count += 1
+                    elif tokens_list[j] == ')':
+                        paren_count -= 1
+                    j += 1
+                
+                if paren_count == 0:
+                    # Reconstruct the expression: %hi(arg1 + arg2 + ... + argN)
+                    expr_tokens = tokens_list[i+2:j-1]
+                    expr_str = ' '.join(str(tok) for tok in expr_tokens)
+                    expr_str = f'{t.lower()}({expr_str})'
+                    result.append(self._resolve_expr(expr_str))
+                    i = j
+                    continue
+            
             # Check for offset(reg) pattern: int/str, '(', int, ')'
             if (i + 3 < len(tokens_list) and
                     tokens_list[i + 1] == '(' and
@@ -1150,13 +1204,7 @@ class RvAssembler:
                 i += 2
                 continue
 
-            # Punctuation
-            if c in ',()+-*/&|^~@':
-                tokens.append(c)
-                i += 1
-                continue
-
-            # Numbers
+            # Numbers (must come before punctuation to properly handle negative numbers)
             if c.isdigit() or (c == '-' and i + 1 < len(line) and line[i+1].isdigit()):
                 j = i
                 if c == '-':
@@ -1203,6 +1251,12 @@ class RvAssembler:
                 except ValueError:
                     pass
 
+            # Punctuation (must come after numbers to avoid splitting negative numbers)
+            if c in ',()+-*/&|^~@':
+                tokens.append(c)
+                i += 1
+                continue
+
             # Identifiers and keywords
             if c.isalpha() or c in '_.$%':
                 j = i
@@ -1245,21 +1299,25 @@ class RvAssembler:
 
     @staticmethod
     def _decode_string(raw):
-        """Decode escape sequences in a raw string literal."""
+        """
+        Decode escape sequences in a raw string literal.
+        Only process common escape sequences; unknown ones are passed through literally.
+        """
         result = []
         i = 0
         while i < len(raw):
             if raw[i] == '\\' and i + 1 < len(raw):
                 esc = raw[i + 1]
+                # Only process the most common escapes to avoid interfering with paths
                 emap = {
-                    'n': '\n', 't': '\t', 'r': '\r', '\\': '\\',
-                    '"': '"', "'": "'", '0': '\0', 'a': '\a',
-                    'b': '\b', 'f': '\f', 'v': '\v',
+                    'n': '\n', 'r': '\r', '\\': '\\',
+                    '"': '"', "'": "'", '0': '\0',
                 }
                 if esc in emap:
                     result.append(emap[esc])
                     i += 2
                 elif esc == 'x':
+                    # Hex escape sequences
                     hx = ''
                     i += 2
                     while i < len(raw) and raw[i] in '0123456789abcdefABCDEF':
@@ -1267,6 +1325,8 @@ class RvAssembler:
                         i += 1
                     result.append(chr(int(hx, 16)) if hx else '\x00')
                 else:
+                    # Unknown escape: pass through literally (important for Windows paths)
+                    result.append('\\')
                     result.append(esc)
                     i += 2
             else:
@@ -1383,7 +1443,7 @@ class RvAssembler:
     def _error(self, msg, filename=None, lineno=None):
         fn = filename or self._filename
         ln = lineno or self._lineno
-        raise AssemblerError(msg, fn, ln)
+        raise RvAssemblerError(msg, fn, ln)
 
     def _warning(self, msg):
         self._warnings.append(f'{self._filename}:{self._lineno}: Warning: {msg}')

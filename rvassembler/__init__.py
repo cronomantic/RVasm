@@ -2,7 +2,7 @@
 RVasm - RISC-V RV32IMC Assembler
 """
 
-from .core import RvAssembler, AssemblerError
+from .core import RvAssembler, RvAssemblerError
 
-__all__ = ['RvAssembler', 'AssemblerError']
+__all__ = ['RvAssembler', 'RvAssemblerError']
 __version__ = '1.0.0'
