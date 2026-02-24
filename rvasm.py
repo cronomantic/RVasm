@@ -146,9 +146,8 @@ def main():
     if emit_all or args.hex:
         gen(True, '.hex', asm.write_ihex, args.base_address)
 
-    if args.verbose or True:
-        for path in generated:
-            print(f'  Generated: {path}')
+    for path in generated:
+        print(f'  Generated: {path}')
 
 
 if __name__ == '__main__':

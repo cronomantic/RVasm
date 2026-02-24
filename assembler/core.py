@@ -544,7 +544,8 @@ class Assembler:
         elif directive in ('.align', '.p2align'):
             align_val = clean[0] if clean else 2
             if isinstance(align_val, int):
-                alignment = 1 << align_val if directive == '.align' else align_val
+                # Both .align and .p2align use power-of-2 alignment on RISC-V
+                alignment = 1 << align_val
                 cur = sec.current_address
                 rem = cur % alignment
                 if rem:
@@ -763,10 +764,8 @@ class Assembler:
 
         if directive in ('.align', '.p2align'):
             align_val = self._resolve_expr(clean[0]) if clean else 2
-            if directive == '.align':
-                alignment = 1 << align_val
-            else:
-                alignment = align_val
+            # Both .align and .p2align use power-of-2 alignment on RISC-V (GAS convention)
+            alignment = 1 << align_val
             fill = self._resolve_expr(clean[1]) if len(clean) > 1 else 0
             cur = sec.current_address
             rem = cur % alignment
