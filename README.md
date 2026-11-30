@@ -18,6 +18,8 @@ A modern, two-pass RISC-V assembler written in Python for assembling RV32IMC (32
   - Verilog MEM binary format (`$readmemb`)
   - Intel HEX (for EEPROM programming)
 - ✅ **RISC-V address operators** - `%hi()`, `%lo()`, `%pcrel_hi()` and `%pcrel_lo()`
+- ✅ **Automatic RVC compression** (opt-in) - `.option rvc`, `--rvc`, with branch relaxation; output matches LLVM
+- ✅ **Numeric local labels** - `1:` with `1b` / `1f` references
 - ✅ **Macros, repetition and conditional assembly** - `.macro` (nested, `\@`, defaults), `.rept`/`.irp`/`.irpc`, `.if`/`.ifdef`/`.ifeq`/… with `.elseif`/`.else`
 - ✅ **Error handling** - Clear error messages with file and line number information
 - ✅ **Atomic file writes** - Safe writing with rollback on errors
@@ -51,6 +53,9 @@ python rvasm.py --binary --memh --hex input.s -o prog
 # Every format, plus the section layout and symbol table
 python rvasm.py --all -v input.s
 ```
+
+Add `--rvc` to compress eligible instructions automatically (see
+[Compressed instructions](#compressed-instructions)).
 
 `python -m rvassembler` accepts the same options as `rvasm.py`.
 Use `-I DIR` to add directories to the `.include`/`.incbin` search path.
@@ -163,6 +168,53 @@ c.add x1, x2          # Compressed add
 c.jr  x1              # Compressed jump register
 c.jalr x1             # Compressed jump and link
 ```
+
+### Local labels
+
+Numeric labels can be defined any number of times. `Nb` refers to the most
+recent `N:` before the reference and `Nf` to the next one after it:
+
+```asm
+copy:
+1:  lbu   t0, 0(a1)
+    sb    t0, 0(a0)
+    addi  a0, a0, 1
+    addi  a1, a1, 1
+    bnez  t0, 1b          # back to the 1: above
+    beqz  a2, 1f          # forward to the next 1:
+    nop
+1:  ret
+```
+
+They are not written to the ELF symbol table, and work inside macros and
+`.rept` blocks.
+
+### Compressed instructions
+
+Compressed (`c.*`) instructions can always be written explicitly. Automatic
+compression of ordinary instructions is off by default (so existing code
+keeps its size and addresses) and is enabled with `.option rvc` in the
+source, `--rvc` on the command line or `RvAssembler(compress=True)`:
+
+```asm
+    .option rvc
+    addi  a0, a0, 1       # -> c.addi a0, 1
+    mv    a1, a0          # -> c.mv a1, a0
+    ret                   # -> c.jr ra
+    .option push
+    .option norvc         # region that must keep 32-bit instructions
+    addi  a0, a0, 1
+    .option pop
+```
+
+The compressed form chosen for each instruction is the one LLVM picks.
+Branches and jumps to labels in the same section are compressed when they can
+reach their target; the assembler repeats its first pass until every
+compressed branch fits, growing the others to 32 bits (as GNU as and LLVM
+do). Branches to other sections or to external symbols, and instructions
+whose immediate is only defined later in the source, stay 32-bit. `li` uses
+`lui` + `addi`, so a few constants (e.g. 2048) take 2 bytes more than with
+LLVM, which uses `c.li` + `c.slli` there.
 
 ### Pseudo-Instructions
 
@@ -499,6 +551,11 @@ The encodings are checked against tables generated with LLVM; if `llvm-mc`
 and `ld.lld` are installed, extra tests compare against them directly.
 
 ## Changelog
+
+### Version 1.2.0
+- Numeric local labels (`1:`, `1b`, `1f`)
+- Optional automatic RVC compression (`.option rvc`/`norvc`/`push`/`pop`,
+  `--rvc`, `compress=True`) with branch relaxation
 
 ### Version 1.1.0
 - Fixed: stores (`sb`/`sh`/`sw`/`c.sw`) swapped their registers; several RVC

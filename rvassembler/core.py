@@ -36,10 +36,11 @@ from .instructions import (
     parse_fence_operand, REGISTERS, CSR_NAMES,
 )
 from .pseudo import (
-    expand_pseudo, is_pseudo, pseudo_size, li_sequence, li_size,
+    expand_pseudo, is_pseudo, pseudo_size, li_sequence,
     PSEUDO_SIGNATURES, _hi20, _lo12,
 )
 from .expr import Val, ExprError, UndefinedSymbol, evaluate, is_operator
+from .rvc import compress, offset_fits, COMPRESSIBLE
 from .elf import (
     ELF32Writer, ABS_SECTION,
     STB_GLOBAL, STB_LOCAL, STB_WEAK,
@@ -94,6 +95,19 @@ class Mod:
 
     def __repr__(self):
         return f'%{self.kind}({self.val!r})'
+
+
+class Pending:
+    """An expression that cannot be evaluated yet (pass 1, forward reference)."""
+    __slots__ = ('tokens',)
+
+    def __init__(self, tokens):
+        self.tokens = tokens
+
+
+def _local_label_name(number, instance):
+    """Internal name of instance *instance* of numeric local label *number*."""
+    return f'.L{number}\x02{instance}'
 
 
 def _is_punct(tok, ch):
@@ -388,6 +402,8 @@ class _AsmEnv:
     def lookup(self, name):
         a = self.asm
         if name == '.':
+            if a._dot is not None:
+                return Val(a._dot[1], a._dot[0])
             return Val(a._sec().size, a._current_section)
         sym = a._symbols.get(name)
         if sym is not None and sym.defined:
@@ -396,6 +412,9 @@ class _AsmEnv:
             return Val(0, name)
         if a._pass != 1 and name in a._extern_decls:
             return Val(0, name)      # external symbol
+        if name.startswith('.L') and '\x02' in name:
+            number = name[2:name.index('\x02')]
+            raise UndefinedSymbol(f'{number}f (no later definition of local label {number})')
         raise UndefinedSymbol(name)
 
     def section_of(self, sym):
@@ -421,7 +440,7 @@ class _AsmEnv:
         if self.section_of(val.sym) is None:
             raise ExprError(f'external symbol {val.sym!r} can only be used as '
                             f'symbol + constant')
-        if a._pass == 1:
+        if a._pass in (1, 'relax'):
             raise ExprError(f'value of {val.sym!r} is not known yet; a constant is required')
         a._layout_refs.add(f'{a._filename}:{a._lineno}')
         return self.address_of(val.sym) + val.const
@@ -471,7 +490,7 @@ _DATA_SIZES = {
     '.dword': 8, '.8byte': 8, '.quad': 8,
 }
 
-_IGNORED_DIRECTIVES = ('.file', '.ident', '.option', '.attribute', '.addrsig',
+_IGNORED_DIRECTIVES = ('.file', '.ident', '.attribute', '.addrsig',
                        '.addrsig_sym', '.loc', '.end')
 
 _SYMBOL_TYPES = {
@@ -500,28 +519,11 @@ class RvAssembler:
     use, and zero-initialised sections (``.bss``) last.
     """
 
-    def __init__(self, base_address=0):
+    def __init__(self, base_address=0, compress=False):
         self._base_address = base_address
+        # Compress eligible instructions to RVC (as with `.option rvc`)
+        self._compress_default = compress
 
-        # Sections
-        self._sections = {
-            '.text':   Section('.text'),
-            '.data':   Section('.data'),
-            '.bss':    Section('.bss'),
-            '.rodata': Section('.rodata'),
-        }
-        self._section_order = ['.text']   # order of first use
-        self._current_section = '.text'
-
-        # Symbol table
-        self._symbols = {}          # name -> Symbol
-        self._global_decls = set()  # .global / .globl
-        self._weak_decls = set()    # .weak
-        self._extern_decls = set()  # names that may be undefined (external)
-        self._local_decls = set()   # .local
-        self._label_names = set()   # names defined as labels (duplicate check)
-        self._equates = {}          # absolute .equ/.set values (name -> int)
-        self._deferred_equs = []    # .equ that referenced later symbols
         self._externals = set()     # external symbols actually referenced
 
         # Relocation records (pass 2)
@@ -542,16 +544,13 @@ class RvAssembler:
         # Include path
         self._include_dirs = ['.']
 
-        # Conditional assembly stack: list of dicts {parent, active, done}
-        self._cond_stack = []
-
-        # Per-statement decisions taken in pass 1 and replayed in pass 2
         self._pass = 1
         self._line_idx = 0
-        self._li_sizes = {}
-        self._cond_results = {}
         self._pass1_sizes = {}
         self._check_phase = True
+        self._lenient = False       # pass 1: unknown expressions become Pending
+        self._dot = None            # (section, offset) override for '.'
+        self._rvc_long = set()      # branches that must stay 32-bit (relaxation)
 
         self._env = _AsmEnv(self)
         self._pp_env = _PreprocessorEnv(self)
@@ -559,6 +558,44 @@ class RvAssembler:
         # Source tracking
         self._filename = '<input>'
         self._lineno = 0
+
+        self._reset_pass1_state()
+
+    def _reset_pass1_state(self):
+        """State built by pass 1 (pass 1 may run several times to relax branches)."""
+        self._sections = {
+            '.text':   Section('.text'),
+            '.data':   Section('.data'),
+            '.bss':    Section('.bss'),
+            '.rodata': Section('.rodata'),
+        }
+        self._section_order = ['.text']   # order of first use
+        self._current_section = '.text'
+
+        self._symbols = {}          # name -> Symbol
+        self._global_decls = set()  # .global / .globl
+        self._weak_decls = set()    # .weak
+        self._extern_decls = set()  # names that may be undefined (external)
+        self._local_decls = set()   # .local
+        self._label_names = set()   # names defined as labels (duplicate check)
+        self._equates = {}          # absolute .equ/.set values (name -> int)
+        self._deferred_equs = []    # .equ that referenced later symbols
+
+        # Conditional assembly stack: list of dicts {parent, active, done}
+        self._cond_stack = []
+
+        # Per-statement decisions taken in pass 1 and replayed in pass 2
+        self._li_long = {}          # line -> li uses the fixed lui + addi form
+        self._cond_results = {}     # line -> evaluated condition
+        self._rvc = set()           # (line, sub-instruction) emitted compressed
+        self._rvc_candidates = []   # compressed branches to check after pass 1
+        self._reset_per_pass()
+
+    def _reset_per_pass(self):
+        """State that each pass rebuilds from the start of the source."""
+        self._local_counts = {}     # numeric local label -> definitions so far
+        self._rvc_enabled = self._compress_default
+        self._option_stack = []
 
     # ------------------------------------------------------------------
     # Public API
@@ -684,9 +721,13 @@ class RvAssembler:
                     align=align,
                 )
 
-        # Defined symbols
+        # Defined symbols (local .L symbols only when a relocation needs them)
+        referenced = {r.sym_name for r in self._relocs}
         for sym in self._symbols.values():
             if not sym.defined:
+                continue
+            if sym.name.startswith('.L') and sym.name not in referenced \
+                    and not (sym.is_global or sym.is_weak):
                 continue
             binding = STB_GLOBAL if sym.is_global else (STB_WEAK if sym.is_weak else STB_LOCAL)
             if sym.section is None:
@@ -724,11 +765,20 @@ class RvAssembler:
             self._errors.append(str(e))
             return
 
-        # Pass 1: collect symbols
-        self._pass = 1
-        self._run_pass(lines)
-        if self._cond_stack:
-            self._errors.append(f'{self._filename}: missing .endif')
+        # Pass 1: collect symbols.  With RVC compression it is repeated until
+        # every compressed branch reaches its target (sizes only grow).
+        errors_before = list(self._errors)
+        for _ in range(100):
+            self._reset_pass1_state()
+            self._errors = list(errors_before)
+            self._pass = 1
+            self._run_pass(lines)
+            if self._cond_stack:
+                self._errors.append(f'{self._filename}: missing .endif')
+            if self._errors != errors_before or not self._relax():
+                break
+        else:
+            self._errors.append(f'{filename}: branch relaxation did not converge')
         pass1_clean = not self._errors
 
         # Place sections in memory and relocate the pass-1 label values
@@ -741,6 +791,7 @@ class RvAssembler:
             sec._offset = 0
         self._current_section = '.text'
         self._cond_stack = []
+        self._reset_per_pass()
 
         # Pass 2: emit code
         self._pass = 2
@@ -777,6 +828,39 @@ class RvAssembler:
                 self._errors.append(f'{filename}:{lineno}: {e}')
                 if self._pass == 2:
                     self._check_phase = False
+
+    def _relax(self):
+        """
+        Check the compressed branches chosen in pass 1 against the label
+        positions it produced.  Those that cannot reach their target (or
+        point to another section / an external symbol) are marked to be
+        emitted as 32-bit instructions.  Returns True if anything changed.
+        """
+        changed = False
+        saved = self._pass
+        self._pass = 'relax'
+        try:
+            for key, sec_name, offset, target, c_mn, filename, lineno in self._rvc_candidates:
+                self._filename, self._lineno = filename, lineno
+                fits = False
+                try:
+                    if isinstance(target, Pending):
+                        self._dot = (sec_name, offset)
+                        try:
+                            target = evaluate(target.tokens, self._env)
+                        finally:
+                            self._dot = None
+                    if target.sym is not None and self._env.section_of(target.sym) == sec_name:
+                        fits = offset_fits(c_mn, self._env.address_of(target.sym)
+                                           + target.const - offset)
+                except (ExprError, RvAssemblerError):
+                    fits = False
+                if not fits:
+                    self._rvc_long.add(key)
+                    changed = True
+        finally:
+            self._pass = saved
+        return changed
 
     def _layout_sections(self):
         """
@@ -1044,7 +1128,7 @@ class RvAssembler:
         the number of macros expanded so far.  For backwards compatibility a
         bare ``param`` that forms a whole word is also substituted.
         """
-        label_m = re.match(r'^([a-zA-Z_\.\$][a-zA-Z0-9_\.\$]*)\s*:\s*', line)
+        label_m = re.match(r'^(\d+|[a-zA-Z_\.\$][a-zA-Z0-9_\.\$]*)\s*:\s*', line)
         stripped = line[label_m.end():] if label_m else line
         m = re.match(r'^([a-zA-Z_][a-zA-Z0-9_\.]*)(?![\w.$])(.*)', stripped)
         if not m or m.group(1) not in self._macros:
@@ -1117,6 +1201,11 @@ class RvAssembler:
 
         label_name, rest = self._split_label(stripped)
         if label_name:
+            if label_name.isdigit():
+                number = str(int(label_name))
+                count = self._local_counts.get(number, 0)
+                self._local_counts[number] = count + 1
+                label_name = _local_label_name(number, count)
             if self._pass == 1:
                 self._define_label(label_name)
             elif self._check_phase:
@@ -1147,7 +1236,7 @@ class RvAssembler:
         if first.startswith('.') and first != '.':
             self._directive(first.lower(), tokens[1:])
         elif self._pass == 1:
-            self._advance_pc_for_instruction(first.lower(), tokens[1:])
+            self._pass1_instruction(first.lower(), tokens[1:])
         else:
             self._emit_instruction(first.lower(), tokens[1:])
 
@@ -1156,10 +1245,12 @@ class RvAssembler:
     # ------------------------------------------------------------------
 
     def _eval(self, tokens, what):
-        """Evaluate an expression token list to a Val."""
+        """Evaluate an expression token list to a Val (or Pending when lenient)."""
         try:
             return evaluate(tokens, self._env)
         except ExprError as e:
+            if self._lenient:
+                return Pending(list(tokens))
             self._error(f'{what}: {e}')
 
     def _to_int(self, val, what):
@@ -1365,6 +1456,22 @@ class RvAssembler:
                 self._symbols[groups[0][0]].size = self._const(groups[1], d)
             return
 
+        if d == '.option':
+            option = groups[0][0] if groups and len(groups[0]) == 1 else None
+            option = option.lower() if _is_identifier(option) else None
+            if option == 'rvc':
+                self._rvc_enabled = True
+            elif option == 'norvc':
+                self._rvc_enabled = False
+            elif option == 'push':
+                self._option_stack.append(self._rvc_enabled)
+            elif option == 'pop':
+                if not self._option_stack:
+                    self._error('.option pop without .option push')
+                self._rvc_enabled = self._option_stack.pop()
+            # pic, nopic, relax, norelax, arch, ...: no effect here
+            return
+
         if d in _IGNORED_DIRECTIVES or d.startswith('.cfi_'):
             return
 
@@ -1450,34 +1557,71 @@ class RvAssembler:
     # Instructions
     # ------------------------------------------------------------------
 
-    def _advance_pc_for_instruction(self, mnemonic, args):
-        """Advance the virtual PC by the size of the instruction (pass 1)."""
+    def _pass1_instruction(self, mnemonic, args):
+        """
+        Advance the location counter by the size of an instruction (pass 1),
+        deciding which instructions are emitted compressed.
+        """
         sec = self._sec()
         if mnemonic.startswith('c.'):
             sec.advance(2)
-        elif mnemonic == 'li':
-            size = self._pass1_li_size(args)
-            self._li_sizes[self._line_idx] = size
-            sec.advance(size)
-        elif is_pseudo(mnemonic):
-            sec.advance(pseudo_size(mnemonic, []))
-        else:
-            sec.advance(4)
+            return
+        if mnemonic != 'li' and not (self._rvc_enabled and
+                                     (mnemonic in COMPRESSIBLE or is_pseudo(mnemonic))):
+            sec.advance(pseudo_size(mnemonic, []) if is_pseudo(mnemonic) else 4)
+            return
+        size = 0
+        for sub_idx, (sub_mn, sub_ops) in enumerate(self._pass1_expand(mnemonic, args)):
+            size += self._pass1_sub_size(sub_mn, sub_ops, (self._line_idx, sub_idx),
+                                         sec.size + size)
+        sec.advance(size)
 
-    def _pass1_li_size(self, args):
-        """
-        Size of ``li`` in pass 1: exact when the value is already a known
-        constant, otherwise 8 bytes (lui + addi) are reserved.
-        """
-        groups = _split_operands(args)
-        if len(groups) == 2 and groups[1]:
-            try:
-                val = evaluate(groups[1], self._env)
-            except ExprError:
-                return 8
-            if val.sym is None:
-                return li_size(val.const)
-        return 8
+    def _pass1_expand(self, mnemonic, args):
+        """Real instructions an instruction expands to, as far as pass 1 knows."""
+        self._lenient = True
+        try:
+            _, ops = self._parse_operands(mnemonic, args)
+        finally:
+            self._lenient = False
+        if mnemonic == 'li':
+            rd, val = ops
+            known = isinstance(val, Val) and val.sym is None
+            self._li_long[self._line_idx] = not known
+            if known:
+                return li_sequence(rd, val.const)
+            return [('lui', [rd, Pending([])]), ('addi', [rd, rd, Pending([])])]
+        if mnemonic in ('la', 'lla', 'call', 'tail'):
+            return [(None, None), (None, None)]     # auipc + addi/jalr, never compressed
+        if is_pseudo(mnemonic):
+            return expand_pseudo(mnemonic, ops)
+        return [(mnemonic, ops)]
+
+    def _pass1_sub_size(self, mn, ops, key, offset):
+        """Size of one real instruction in pass 1 (2 if it will be compressed)."""
+        if mn is None or not self._rvc_enabled or mn not in COMPRESSIBLE:
+            return 4
+        values = []
+        target = None
+        for idx, op in enumerate(ops):
+            if isinstance(op, int):
+                values.append(int(op))
+            elif isinstance(op, Val) and op.sym is None:
+                values.append(op.const)
+            elif _field_kind(mn, idx) in _PCREL_FIELDS and isinstance(op, (Val, Pending)):
+                target = op                      # label: decided by relaxation
+                values.append(0)
+            else:
+                return 4                         # unknown or relocated immediate
+        c = compress(mn, values)
+        if c is None:
+            return 4
+        if target is not None:
+            if key in self._rvc_long:
+                return 4
+            self._rvc_candidates.append((key, self._current_section, offset, target, c[0],
+                                         self._filename, self._lineno))
+        self._rvc.add(key)
+        return 2
 
     def _emit_instruction(self, mnemonic, args):
         """Encode and emit one instruction (or expanded pseudo)."""
@@ -1497,20 +1641,26 @@ class RvAssembler:
             return
 
         _, operands = self._parse_operands(mnemonic, args)
-        self._emit_real(mnemonic, operands)
+        self._emit_real(mnemonic, operands, (self._line_idx, 0))
 
     def _fence_operand(self, group):
         if len(group) == 1 and _is_identifier(group[0]) and group[0] not in self._symbols:
             return parse_fence_operand(group[0])
         return self._const(group, 'fence')
 
-    def _emit_real(self, mnemonic, operands):
+    def _emit_real(self, mnemonic, operands, key=None):
         """Resolve operands of a real instruction and emit it."""
         sec = self._sec()
         pc = sec.current_address
         resolved = [self._resolve_operand(mnemonic, idx, op, pc)
                     for idx, op in enumerate(operands)]
-        if mnemonic.startswith('c.'):
+        if key in self._rvc:
+            c = compress(mnemonic, resolved)
+            if c is None:
+                self._error(f'internal phase error: {mnemonic} was compressed in pass 1 '
+                            f'but its operands no longer allow it')
+            sec.emit_half(encode_compressed(*c))
+        elif mnemonic.startswith('c.'):
             sec.emit_half(encode_compressed(mnemonic, resolved))
         else:
             sec.emit_word(encode_instruction(mnemonic, resolved))
@@ -1525,15 +1675,15 @@ class RvAssembler:
             rd, val = operands
             if isinstance(val, Mod):
                 self._error('li: relocation modifiers are not allowed')
-            reserved = self._li_sizes.get(self._line_idx, 8)
+            long_form = self._li_long.get(self._line_idx, True)
             if val.sym is None:
-                seq = li_sequence(rd, val.const, force_long=(reserved == 8))
-            else:
+                seq = li_sequence(rd, val.const, force_long=long_form)
+                if not long_form and seq != li_sequence(rd, val.const):
+                    self._error('li: value changed since pass 1 (was the symbol redefined?)')
+            elif long_form:
                 seq = [('lui', [rd, Mod('hi', val)]), ('addi', [rd, rd, Mod('lo', val)])]
-            if 4 * len(seq) != reserved:
-                self._error(
-                    f'li: value needs {4 * len(seq)} bytes but pass 1 reserved '
-                    f'{reserved} (was the symbol redefined?)')
+            else:
+                self._error('li: value changed since pass 1 (was the symbol redefined?)')
         elif mnemonic in ('la', 'lla'):
             rd, val = operands
             seq = self._pcrel_pair(rd, val, pc, 'addi', rd)
@@ -1544,8 +1694,8 @@ class RvAssembler:
         else:
             seq = expand_pseudo(mnemonic, operands)
 
-        for sub_mn, sub_ops in seq:
-            self._emit_real(sub_mn, sub_ops)
+        for sub_idx, (sub_mn, sub_ops) in enumerate(seq):
+            self._emit_real(sub_mn, sub_ops, (self._line_idx, sub_idx))
 
     def _local_target(self, val):
         """True if *val* is in the current section (fixed PC-relative offset)."""
@@ -1854,6 +2004,19 @@ class RvAssembler:
                 j = i
                 while j < n and (line[j].isalnum() or line[j] == '_'):
                     j += 1
+                local = re.fullmatch(r'(\d+)([bf])', line[i:j])
+                if local:                       # numeric local label reference
+                    number = str(int(local.group(1)))
+                    count = self._local_counts.get(number, 0)
+                    if local.group(2) == 'b':
+                        if count == 0:
+                            self._error(f'{line[i:j]}: no previous definition of '
+                                        f'local label {number}')
+                        tokens.append(_local_label_name(number, count - 1))
+                    else:
+                        tokens.append(_local_label_name(number, count))
+                    i = j
+                    continue
                 text = line[i:j].replace('_', '')
                 low = text.lower()
                 try:
@@ -1951,7 +2114,7 @@ class RvAssembler:
         If line begins with a label definition (identifier followed by ':'),
         return (label_name, rest).  Otherwise return (None, line).
         """
-        m = re.match(r'^([a-zA-Z_\.\$][a-zA-Z0-9_\.\$]*)(\s*):(.*)$', line)
+        m = re.match(r'^(\d+|[a-zA-Z_\.\$][a-zA-Z0-9_\.\$]*)(\s*):(.*)$', line)
         if m:
             return m.group(1), m.group(3).strip()
         return None, line

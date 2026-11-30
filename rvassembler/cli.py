@@ -105,6 +105,8 @@ def main(argv=None):
                         help='Address of the first section (default: 0x00000000)')
     parser.add_argument('--no-words', action='store_true', dest='no_words',
                         help='Emit MEM files byte-by-byte instead of word-by-word')
+    parser.add_argument('--rvc', '--compress', action='store_true', dest='rvc',
+                        help='Compress eligible instructions to RVC (like ".option rvc")')
     parser.add_argument('-I', '--include-dir', action='append', default=[],
                         metavar='DIR', dest='include_dirs',
                         help='Add a directory to the .include/.incbin search path')
@@ -119,7 +121,7 @@ def main(argv=None):
     else:
         formats = [f for f in _FORMATS if getattr(args, f)] or ['elf']
 
-    asm = RvAssembler(base_address=args.base_address)
+    asm = RvAssembler(base_address=args.base_address, compress=args.rvc)
     asm._include_dirs[:0] = args.include_dirs
 
     try:
@@ -157,13 +159,14 @@ def assemble(
     base_address: int = 0,
     as_bytes: bool = False,
     verbose: bool = False,
+    compress: bool = False,
 ) -> bool:
     """
     Assemble *input* and write the requested outputs.
 
     Returns True on success; errors are printed to stderr.
     """
-    asm = RvAssembler(base_address=base_address)
+    asm = RvAssembler(base_address=base_address, compress=compress)
     try:
         asm.assemble_file(input)
     except RvAssemblerError as e:
