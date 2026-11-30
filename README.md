@@ -225,7 +225,7 @@ lw    x2, 0(x1)               # Load from symbol
 .string "hello"   # Same as .asciz
 
 # Alignment
-.align  4         # Align to 4-byte boundary
+.align  2         # Align to 2^2 = 4-byte boundary (power of two, as in GAS for RISC-V)
 .p2align 3        # Align to 2^3 = 8-byte boundary
 .balign 16        # Align to 16-byte boundary
 
@@ -247,22 +247,40 @@ lw    x2, 0(x1)               # Load from symbol
 .equiv  CONST, 42 # Same as .equ
 
 # Organization
-.org    0x1000    # Set current address
+.org    0x100     # Advance to offset 0x100 from the start of the current section
 .section .text    # Switch to named section
 
 # Misc
 .include "file.s" # Include another assembly file
 .incbin  "file.bin" # Include raw binary file
-.macro   name, arg1, arg2... # Define macro
+.macro   name, arg1, arg2=default # Define macro; use \arg1, \arg2 in the body
 .endm             # End macro
 .rept   count     # Repeat block
 .endr             # End repeat
 .if     condition # Conditional assembly
 .ifdef  SYMBOL
 .ifndef SYMBOL
+.elseif condition
 .else
 .endif
 ```
+
+`.if` accepts a single number or `.equ` symbol. `.ifdef`/`.ifndef` only see
+symbols defined *before* that line (as in GNU as).
+
+Directive arguments that determine sizes (`.space`, `.fill`, `.align`,
+`.balign`, `.org`, `.comm`) must be numbers or symbols defined with `.equ`
+earlier in the source.
+
+### Memory layout
+
+Sections are placed one after another starting at the base address
+(`--base-address`, default 0): `.text` first, then the other sections with
+contents in order of first use, and zero-initialised sections (`.bss`) last.
+Each section after the first starts at a multiple of its largest alignment
+(at least 4 bytes). Labels get their final absolute addresses, so `la`,
+`%hi`/`%lo` and `.word label` work across sections, and the flat outputs
+(binary, MEM, Intel HEX) contain every section at its address.
 
 ### Example Programs
 

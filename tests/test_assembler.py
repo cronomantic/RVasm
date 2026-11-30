@@ -138,9 +138,9 @@ class TestInstructionEncoding(unittest.TestCase):
         self.assertEqual((result >> 12) & 0x7, 0b010)
 
     def test_encode_instruction_sw(self):
-        # sw rs1, imm(rs2) -> operands: [rs1_base, rs2_src, imm]
-        result = encode_instruction('sw', [2, 1, 0])
-        self.assertEqual(result & 0x7F, OPCODES['STORE'])
+        # sw rs2, imm(rs1) -> operands in assembly order: [rs2_src, rs1_base, imm]
+        result = encode_instruction('sw', [1, 2, 0])
+        self.assertEqual(result, encode_s(OPCODES['STORE'], 0b010, 2, 1, 0))
 
     def test_encode_instruction_jal(self):
         result = encode_instruction('jal', [1, 8])
@@ -924,11 +924,8 @@ class TestSampleFiles(unittest.TestCase):
         if not os.path.exists(path):
             self.skipTest('hello.s not found')
         a = RvAssembler()
-        # hello.s uses %hi()/%lo() which are GNU-style, skip if it fails
-        try:
-            a.assemble_file(path)
-        except RvAssemblerError:
-            pass  # Some features may not be fully tested yet
+        a.assemble_file(path)
+        self.assertGreater(len(a._sections['.text'].data), 0)
 
     def test_all_outputs_from_minimal(self):
         path = os.path.join(self.SAMPLES_DIR, 'minimal.s')

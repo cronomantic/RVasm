@@ -36,7 +36,7 @@ RV32_OPCODES = {
     'c.beqz', 'c.bnez',
     'c.j', 'c.jal',
     # Pseudo-instructions
-    'nop', 'li', 'la', 'mv', 'not', 'neg', 'negw',
+    'nop', 'li', 'la', 'mv', 'not', 'neg',
     'seqz', 'snez', 'sltz', 'sgtz',
     'beqz', 'bnez', 'blez', 'bgez', 'bltz', 'bgtz',
     'bgt', 'ble', 'bgtu', 'bleu',

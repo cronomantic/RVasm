@@ -86,6 +86,12 @@ def write_binary(sections, path, base_address=0):
         _write_file_safely(path, b'', is_binary=True)
         return
 
+    start = min(addr for addr, _ in sections)
+    if start < base_address:
+        raise ValueError(
+            f'Section at 0x{start:08X} is below base address 0x{base_address:08X}'
+        )
+
     # Find span
     end = max(addr + len(data) for addr, data in sections)
     size = end - base_address

@@ -10,6 +10,24 @@ Supports the following extensions:
 """
 
 # ---------------------------------------------------------------------------
+# Register operand type
+# ---------------------------------------------------------------------------
+
+class Reg(int):
+    """
+    A register operand.
+
+    It behaves exactly like its register number (so the encoders can use it
+    as a plain int) but lets the assembler tell ``x5``/``t0`` apart from the
+    immediate ``5`` when validating operands.
+    """
+    __slots__ = ()
+
+    def __repr__(self):
+        return f'x{int(self)}'
+
+
+# ---------------------------------------------------------------------------
 # Register name -> register number
 # ---------------------------------------------------------------------------
 
@@ -309,9 +327,10 @@ def encode_instruction(mnemonic, operands):
         return encode_i(opcode, funct3, rd, rs1, (funct7 << 5) | (shamt & 0x1F))
 
     # --- S-type ---
+    # Operand order follows the assembly syntax ``sw rs2, imm(rs1)``.
     if mn in S_TYPE:
         opcode, funct3 = S_TYPE[mn]
-        rs1, rs2, imm = operands
+        rs2, rs1, imm = operands
         check_imm(imm, 12, signed=True, name=mn)
         return encode_s(opcode, funct3, rs1, rs2, imm)
 
@@ -328,7 +347,13 @@ def encode_instruction(mnemonic, operands):
     if mn in U_TYPE:
         opcode = U_TYPE[mn]
         rd, imm = operands
-        # imm may be passed as full 32-bit value (upper 20 bits matter)
+        # 20-bit immediate (as written in GAS: ``lui a0, 0x12345``).
+        # Negative values down to -2**19 are accepted as their 20-bit
+        # two's complement.
+        if not (-(1 << 19) <= imm <= 0xFFFFF):
+            raise ValueError(
+                f'{mn} value {imm} out of range [{-(1 << 19)}, {0xFFFFF}] for 20-bit field'
+            )
         return encode_u(opcode, rd, imm)
 
     # --- JAL ---
@@ -344,6 +369,8 @@ def encode_instruction(mnemonic, operands):
     # --- FENCE ---
     if mn == 'fence':
         pred, succ = operands  # 4-bit fields each
+        check_imm(pred, 4, signed=False, name='fence predecessor')
+        check_imm(succ, 4, signed=False, name='fence successor')
         return encode_i(OPCODES['MISC_MEM'], 0b000, 0, 0, ((pred & 0xF) << 4) | (succ & 0xF))
 
     if mn == 'fence.i':
@@ -358,6 +385,9 @@ def encode_instruction(mnemonic, operands):
     if mn in CSR_TYPE:
         opcode, funct3 = CSR_TYPE[mn]
         rd, csr, rs1_uimm = operands
+        check_imm(csr, 12, signed=False, name=f'{mn} CSR number')
+        if funct3 & 0b100:   # csrr*i: 5-bit unsigned immediate
+            check_imm(rs1_uimm, 5, signed=False, name=mn)
         return encode_i(opcode, funct3, rd, rs1_uimm, csr)
 
     raise ValueError(f'Unknown instruction: {mnemonic}')
@@ -374,9 +404,66 @@ def _c_reg(reg):
     return C_REGS[reg]
 
 
-def encode_compressed(mnemonic, operands):
+def _scatter(value, mapping):
+    """
+    Place bits of *value* into an instruction word.
+
+    *mapping* is a sequence of (source_bit, dest_bit) pairs, so the
+    tables below can be read directly against the RISC-V spec diagrams.
+    """
+    out = 0
+    for src, dst in mapping:
+        out |= ((value >> src) & 1) << dst
+    return out
+
+
+def _c_check(name, value, lo, hi, multiple=1, nonzero=False):
+    """Range / alignment check for compressed immediates."""
+    if not (lo <= value <= hi) or value % multiple or (nonzero and value == 0):
+        constraints = []
+        if nonzero:
+            constraints.append('non-zero')
+        if multiple > 1:
+            constraints.append(f'a multiple of {multiple}')
+        extra = f' ({", ".join(constraints)})' if constraints else ''
+        raise ValueError(
+            f'{name}: immediate {value} must be in range [{lo}, {hi}]{extra}'
+        )
+    return value
+
+
+def _c_nonzero_reg(name, reg, what='rd'):
+    if reg == 0:
+        raise ValueError(f'{name}: {what} cannot be x0')
+
+
+# Bit placement tables (source immediate bit -> instruction bit)
+_CJ_OFFSET = [(11, 12), (4, 11), (9, 10), (8, 9), (10, 8), (6, 7),
+              (7, 6), (3, 5), (2, 4), (1, 3), (5, 2)]                 # offset[11|4|9:8|10|6|7|3:1|5]
+_CB_OFFSET = [(8, 12), (4, 11), (3, 10), (7, 6), (6, 5),
+              (2, 4), (1, 3), (5, 2)]                                 # offset[8|4:3] .. offset[7:6|2:1|5]
+_CL_UIMM   = [(5, 12), (4, 11), (3, 10), (2, 6), (6, 5)]              # uimm[5:3] .. uimm[2|6]
+_CI_IMM6   = [(5, 12), (4, 6), (3, 5), (2, 4), (1, 3), (0, 2)]        # imm[5] .. imm[4:0]
+_CLWSP     = [(5, 12), (4, 6), (3, 5), (2, 4), (7, 3), (6, 2)]        # uimm[5] .. uimm[4:2|7:6]
+_CSWSP     = [(5, 12), (4, 11), (3, 10), (2, 9), (7, 8), (6, 7)]      # uimm[5:2|7:6]
+_CIW_UIMM  = [(5, 12), (4, 11), (9, 10), (8, 9), (7, 8), (6, 7),
+              (2, 6), (3, 5)]                                         # nzuimm[5:4|9:6|2|3]
+_C16SP     = [(9, 12), (4, 6), (6, 5), (8, 4), (7, 3), (5, 2)]        # nzimm[9] .. nzimm[4|6|8:7|5]
+
+_CA_FUNCT = {'c.sub': 0b00, 'c.xor': 0b01, 'c.or': 0b10, 'c.and': 0b11}
+
+
+def encode_compressed(mnemonic, operands):  # noqa: C901
     """
     Encode a 16-bit RV32C compressed instruction.
+
+    Operand order follows the assembly syntax, with memory operands
+    ``off(base)`` already split into ``base, off``:
+
+      c.lw   rd', rs1', uimm        c.sw   rs2', rs1', uimm
+      c.lwsp rd,  sp,   uimm        c.swsp rs2,  sp,   uimm
+      c.addi4spn rd', sp, nzuimm    c.addi16sp sp, nzimm
+
     Returns a 16-bit integer or raises ValueError.
     """
     mn = mnemonic.lower()
@@ -384,269 +471,183 @@ def encode_compressed(mnemonic, operands):
     # --- CR format ---
     if mn == 'c.mv':
         rd, rs2 = operands
-        if rd == 0:
-            raise ValueError('c.mv: rd cannot be x0')
-        return 0b1000_0000_0000_0010 | ((rd & 0x1F) << 7) | ((rs2 & 0x1F) << 2)
+        _c_nonzero_reg(mn, rd)
+        _c_nonzero_reg(mn, rs2, 'rs2')       # rs2 = x0 would encode c.jr
+        return 0x8002 | (rd << 7) | (rs2 << 2)
 
     if mn == 'c.add':
         rd, rs2 = operands
-        if rd == 0 or rs2 == 0:
-            raise ValueError('c.add: registers cannot be x0')
-        return 0b1001_0000_0000_0010 | ((rd & 0x1F) << 7) | ((rs2 & 0x1F) << 2)
+        _c_nonzero_reg(mn, rd)
+        _c_nonzero_reg(mn, rs2, 'rs2')       # rs2 = x0 would encode c.jalr
+        return 0x9002 | (rd << 7) | (rs2 << 2)
 
     if mn == 'c.jr':
         rs1, = operands
-        if rs1 == 0:
-            raise ValueError('c.jr: rs1 cannot be x0')
-        return 0b1000_0000_0000_0010 | ((rs1 & 0x1F) << 7)
+        _c_nonzero_reg(mn, rs1, 'rs1')
+        return 0x8002 | (rs1 << 7)
 
     if mn == 'c.jalr':
         rs1, = operands
-        if rs1 == 0:
-            raise ValueError('c.jalr: rs1 cannot be x0')
-        return 0b1001_0000_0000_0010 | ((rs1 & 0x1F) << 7)
+        _c_nonzero_reg(mn, rs1, 'rs1')
+        return 0x9002 | (rs1 << 7)
 
     if mn == 'c.ebreak':
-        return 0b1001_0000_0000_0010
+        return 0x9002
 
     # --- CI format ---
     if mn == 'c.nop':
-        return 0b0000_0000_0000_0001
+        return 0x0001
 
     if mn == 'c.addi':
         rd, imm = operands
-        if rd == 0:
-            raise ValueError('c.addi: rd cannot be x0')
-        nzimm = imm & 0x3F
-        return (0b0000_0000_0000_0001 |
-                ((rd & 0x1F) << 7) |
-                (((nzimm >> 5) & 1) << 12) |
-                ((nzimm & 0x1F) << 2))
-
-    if mn == 'c.addi16sp':
-        imm, = operands  # multiple of 16
-        nzimm = (imm >> 4) & 0x3F  # 6 bits encoding imm[9|4|6|8:7|5]
-        nzimm_enc = (
-            (((imm >> 9) & 1) << 5) |
-            (((imm >> 4) & 1) << 4) |
-            (((imm >> 6) & 1) << 3) |
-            (((imm >> 7) & 3) << 1) |
-            (((imm >> 5) & 1) << 0)
-        )
-        return (0b0110_0000_0000_0001 |
-                (((imm >> 9) & 1) << 12) |
-                (nzimm_enc << 2))
+        _c_nonzero_reg(mn, rd)
+        _c_check(mn, imm, -32, 31, nonzero=True)
+        return 0x0001 | (rd << 7) | _scatter(imm, _CI_IMM6)
 
     if mn == 'c.li':
         rd, imm = operands
-        nzimm = imm & 0x3F
-        return (0b0100_0000_0000_0001 |
-                ((rd & 0x1F) << 7) |
-                (((nzimm >> 5) & 1) << 12) |
-                ((nzimm & 0x1F) << 2))
+        _c_check(mn, imm, -32, 31)
+        return 0x4001 | (rd << 7) | _scatter(imm, _CI_IMM6)
 
     if mn == 'c.lui':
+        # Immediate is the 20-bit value as for ``lui`` (1..31 or 0xFFFE0..0xFFFFF)
         rd, imm = operands
-        if rd == 0 or rd == 2:
-            raise ValueError(f'c.lui: rd cannot be x0 or x2')
-        nzimm = (imm >> 12) & 0x3F
-        return (0b0110_0000_0000_0001 |
-                ((rd & 0x1F) << 7) |
-                (((nzimm >> 5) & 1) << 12) |
-                ((nzimm & 0x1F) << 2))
+        if rd in (0, 2):
+            raise ValueError('c.lui: rd cannot be x0 or x2')
+        if -32 <= imm < 0:
+            imm &= 0xFFFFF
+        if not (1 <= imm <= 31 or 0xFFFE0 <= imm <= 0xFFFFF):
+            raise ValueError(
+                f'c.lui: immediate {imm:#x} must be in range [1, 31] or [0xfffe0, 0xfffff]')
+        return 0x6001 | (rd << 7) | _scatter(imm, _CI_IMM6)
+
+    if mn == 'c.addi16sp':
+        rd, imm = operands
+        if rd != 2:
+            raise ValueError('c.addi16sp: destination must be sp')
+        _c_check(mn, imm, -512, 496, multiple=16, nonzero=True)
+        return 0x6101 | _scatter(imm, _C16SP)
 
     if mn == 'c.slli':
         rd, shamt = operands
-        if rd == 0:
-            raise ValueError('c.slli: rd cannot be x0')
-        return (0b0000_0000_0000_0010 |
-                ((rd & 0x1F) << 7) |
-                (((shamt >> 5) & 1) << 12) |
-                ((shamt & 0x1F) << 2))
+        _c_nonzero_reg(mn, rd)
+        _c_check(mn, shamt, 1, 31)
+        return 0x0002 | (rd << 7) | _scatter(shamt, _CI_IMM6)
 
     if mn == 'c.lwsp':
-        rd, imm = operands
-        if rd == 0:
-            raise ValueError('c.lwsp: rd cannot be x0')
-        uimm = imm & 0xFF
-        uimm_enc = (
-            (((uimm >> 5) & 1) << 4) |
-            (((uimm >> 2) & 7) << 1) |
-            (((uimm >> 6) & 3) << 0)  # bits [7:6]
-        )
-        # Actually: imm[5] | imm[4:2] | imm[7:6]
-        uimm_hi = (uimm >> 5) & 0x1
-        uimm_lo = ((uimm >> 6) & 0x3) | (((uimm >> 2) & 0x7) << 2)
-        return (0b0100_0000_0000_0010 |
-                ((rd & 0x1F) << 7) |
-                (uimm_hi << 12) |
-                (uimm_lo << 2))
+        rd, base, imm = operands
+        _c_nonzero_reg(mn, rd)
+        if base != 2:
+            raise ValueError('c.lwsp: base register must be sp')
+        _c_check(mn, imm, 0, 252, multiple=4)
+        return 0x4002 | (rd << 7) | _scatter(imm, _CLWSP)
 
     # --- CSS format ---
     if mn == 'c.swsp':
-        rs2, imm = operands
-        uimm = imm & 0xFF
-        uimm_enc = (((uimm >> 2) & 0xF) << 2) | (((uimm >> 6) & 0x3) << 6)
-        return (0b1100_0000_0000_0010 |
-                ((rs2 & 0x1F) << 2) |
-                ((uimm_enc & 0xFF) << 7))  # imm[5:2|7:6] at [12:7]
+        rs2, base, imm = operands
+        if base != 2:
+            raise ValueError('c.swsp: base register must be sp')
+        _c_check(mn, imm, 0, 252, multiple=4)
+        return 0xC002 | (rs2 << 2) | _scatter(imm, _CSWSP)
 
     # --- CIW format ---
     if mn == 'c.addi4spn':
-        rd_c, imm = operands
-        nzuimm = (
-            (((imm >> 3) & 1) << 5) |
-            (((imm >> 2) & 1) << 4) |
-            (((imm >> 6) & 0xF) << 0) |
-            (((imm >> 4) & 3) << 0)
-        )
-        # Encoding: nzuimm[5:4|9:6|2|3] at bits [12:5]
-        nzuimm_enc = (
-            (((imm >> 5) & 1) << 7) |
-            (((imm >> 4) & 1) << 6) |
-            (((imm >> 9) & 1) << 5) |
-            (((imm >> 8) & 1) << 4) |
-            (((imm >> 7) & 1) << 3) |
-            (((imm >> 6) & 1) << 2) |
-            (((imm >> 2) & 1) << 1) |
-            (((imm >> 3) & 1) << 0)
-        )
-        return (0b0000_0000_0000_0000 |
-                (_c_reg(rd_c) << 2) |
-                (nzuimm_enc << 5))
+        rd, base, imm = operands
+        if base != 2:
+            raise ValueError('c.addi4spn: source register must be sp')
+        _c_check(mn, imm, 4, 1020, multiple=4, nonzero=True)
+        return 0x0000 | (_c_reg(rd) << 2) | _scatter(imm, _CIW_UIMM)
 
-    # --- CL format ---
+    # --- CL / CS format ---
     if mn == 'c.lw':
-        rd_c, rs1_c, imm = operands
-        uimm_enc = (
-            (((imm >> 3) & 0x7) << 3) |
-            (((imm >> 2) & 1) << 1) |
-            (((imm >> 6) & 1) << 0)
-        )
-        return (0b0100_0000_0000_0000 |
-                (_c_reg(rd_c) << 2) |
-                (uimm_enc << 5) |
-                (_c_reg(rs1_c) << 7))
+        rd, rs1, imm = operands
+        _c_check(mn, imm, 0, 124, multiple=4)
+        return 0x4000 | (_c_reg(rs1) << 7) | (_c_reg(rd) << 2) | _scatter(imm, _CL_UIMM)
 
-    # --- CS format ---
     if mn == 'c.sw':
-        rs1_c, rs2_c, imm = operands
-        uimm_enc = (
-            (((imm >> 3) & 0x7) << 3) |
-            (((imm >> 2) & 1) << 1) |
-            (((imm >> 6) & 1) << 0)
-        )
-        return (0b1100_0000_0000_0000 |
-                (_c_reg(rs2_c) << 2) |
-                (uimm_enc << 5) |
-                (_c_reg(rs1_c) << 7))
+        rs2, rs1, imm = operands
+        _c_check(mn, imm, 0, 124, multiple=4)
+        return 0xC000 | (_c_reg(rs1) << 7) | (_c_reg(rs2) << 2) | _scatter(imm, _CL_UIMM)
 
     # --- CA format ---
-    if mn == 'c.sub':
-        rd_c, rs2_c = operands
-        return (0b1000_1100_0000_0001 |
-                (_c_reg(rd_c) << 7) |
-                (_c_reg(rs2_c) << 2))
-
-    if mn == 'c.xor':
-        rd_c, rs2_c = operands
-        return (0b1000_1100_0010_0001 |
-                (_c_reg(rd_c) << 7) |
-                (_c_reg(rs2_c) << 2))
-
-    if mn == 'c.or':
-        rd_c, rs2_c = operands
-        return (0b1000_1100_0100_0001 |
-                (_c_reg(rd_c) << 7) |
-                (_c_reg(rs2_c) << 2))
-
-    if mn == 'c.and':
-        rd_c, rs2_c = operands
-        return (0b1000_1100_0110_0001 |
-                (_c_reg(rd_c) << 7) |
-                (_c_reg(rs2_c) << 2))
+    if mn in _CA_FUNCT:
+        rd, rs2 = operands
+        return (0x8C01 | (_c_reg(rd) << 7) | (_CA_FUNCT[mn] << 5) | (_c_reg(rs2) << 2))
 
     # --- CB format ---
-    if mn == 'c.srli':
-        rd_c, shamt = operands
-        return (0b1000_0000_0000_0001 |
-                (_c_reg(rd_c) << 7) |
-                (((shamt >> 5) & 1) << 12) |
-                ((shamt & 0x1F) << 2))
-
-    if mn == 'c.srai':
-        rd_c, shamt = operands
-        return (0b1000_0100_0000_0001 |
-                (_c_reg(rd_c) << 7) |
-                (((shamt >> 5) & 1) << 12) |
-                ((shamt & 0x1F) << 2))
+    if mn in ('c.srli', 'c.srai'):
+        rd, shamt = operands
+        _c_check(mn, shamt, 1, 31)
+        funct2 = 0b00 if mn == 'c.srli' else 0b01
+        return 0x8001 | (funct2 << 10) | (_c_reg(rd) << 7) | _scatter(shamt, _CI_IMM6)
 
     if mn == 'c.andi':
-        rd_c, imm = operands
-        nzimm = imm & 0x3F
-        return (0b1000_1000_0000_0001 |
-                (_c_reg(rd_c) << 7) |
-                (((nzimm >> 5) & 1) << 12) |
-                ((nzimm & 0x1F) << 2))
+        rd, imm = operands
+        _c_check(mn, imm, -32, 31)
+        return 0x8801 | (_c_reg(rd) << 7) | _scatter(imm, _CI_IMM6)
 
-    if mn == 'c.beqz':
-        rs1_c, imm = operands
-        offset = imm & 0x1FF
-        enc = (
-            (((offset >> 8) & 1) << 12) |
-            (((offset >> 3) & 3) << 10) |
-            (((offset >> 6) & 3) << 8) |
-            (((offset >> 1) & 3) << 3) |
-            (((offset >> 5) & 1) << 2)
-        )
-        return 0b1100_0000_0000_0001 | (_c_reg(rs1_c) << 7) | (enc & 0x1FFC)
-
-    if mn == 'c.bnez':
-        rs1_c, imm = operands
-        offset = imm & 0x1FF
-        enc = (
-            (((offset >> 8) & 1) << 12) |
-            (((offset >> 3) & 3) << 10) |
-            (((offset >> 6) & 3) << 8) |
-            (((offset >> 1) & 3) << 3) |
-            (((offset >> 5) & 1) << 2)
-        )
-        return 0b1110_0000_0000_0001 | (_c_reg(rs1_c) << 7) | (enc & 0x1FFC)
+    if mn in ('c.beqz', 'c.bnez'):
+        rs1, offset = operands
+        _c_check(mn, offset, -256, 254, multiple=2)
+        base = 0xC001 if mn == 'c.beqz' else 0xE001
+        return base | (_c_reg(rs1) << 7) | _scatter(offset, _CB_OFFSET)
 
     # --- CJ format ---
-    if mn == 'c.j':
-        imm, = operands
-        offset = imm & 0x7FF
-        enc = (
-            (((offset >> 11) & 1) << 12) |
-            (((offset >> 4)  & 1) << 11) |
-            (((offset >> 9)  & 3) << 9)  |
-            (((offset >> 8)  & 1) << 8)  |
-            (((offset >> 10) & 1) << 7)  |
-            (((offset >> 6)  & 1) << 6)  |
-            (((offset >> 7)  & 1) << 5)  |
-            (((offset >> 1)  & 7) << 2)  |
-            (((offset >> 5)  & 1) << 1)
-        )
-        return 0b1010_0000_0000_0001 | (enc & 0x1FFE)
-
-    if mn == 'c.jal':
-        imm, = operands
-        offset = imm & 0x7FF
-        enc = (
-            (((offset >> 11) & 1) << 12) |
-            (((offset >> 4)  & 1) << 11) |
-            (((offset >> 9)  & 3) << 9)  |
-            (((offset >> 8)  & 1) << 8)  |
-            (((offset >> 10) & 1) << 7)  |
-            (((offset >> 6)  & 1) << 6)  |
-            (((offset >> 7)  & 1) << 5)  |
-            (((offset >> 1)  & 7) << 2)  |
-            (((offset >> 5)  & 1) << 1)
-        )
-        return 0b0010_0000_0000_0001 | (enc & 0x1FFE)
+    if mn in ('c.j', 'c.jal'):
+        offset, = operands
+        _c_check(mn, offset, -2048, 2046, multiple=2)
+        base = 0xA001 if mn == 'c.j' else 0x2001
+        return base | _scatter(offset, _CJ_OFFSET)
 
     raise ValueError(f'Unknown compressed instruction: {mnemonic}')
+
+# ---------------------------------------------------------------------------
+# Operand signatures
+# ---------------------------------------------------------------------------
+#
+# Each entry lists the accepted operand shapes for a mnemonic, one letter
+# per comma-separated operand:
+#   r  register
+#   i  immediate, symbol or CSR (anything that is not a register)
+#   m  memory operand  ``offset(reg)`` / ``(reg)``
+#
+# The assembler validates the source operands against these before
+# encoding, so e.g. ``addi a0, a1, t0`` or ``add a0, a1, 5`` are rejected.
+
+_LOADS = ('lb', 'lh', 'lw', 'lbu', 'lhu')
+
+INSTRUCTION_SIGNATURES = {
+    **{mn: ('rrr',) for mn in R_TYPE},
+    **{mn: ('rri',) for mn in I_TYPE if mn not in _LOADS and mn != 'jalr'},
+    **{mn: ('rm',) for mn in _LOADS},
+    'jalr': ('rri', 'rm', 'rr', 'r'),
+    **{mn: ('rri',) for mn in SHIFT_IMM},
+    **{mn: ('rm',) for mn in S_TYPE},
+    **{mn: ('rri',) for mn in B_TYPE},
+    **{mn: ('ri',) for mn in U_TYPE},
+    'jal': ('ri', 'i'),
+    'fence': ('', 'ii'),
+    'fence.i': ('',),
+    **{mn: ('',) for mn in SYSTEM_INST},
+    'csrrw': ('rir',), 'csrrs': ('rir',), 'csrrc': ('rir',),
+    'csrrwi': ('rii',), 'csrrsi': ('rii',), 'csrrci': ('rii',),
+    # RV32C
+    'c.nop': ('',), 'c.ebreak': ('',),
+    'c.addi': ('ri',), 'c.li': ('ri',), 'c.lui': ('ri',),
+    'c.slli': ('ri',), 'c.srli': ('ri',), 'c.srai': ('ri',), 'c.andi': ('ri',),
+    'c.addi16sp': ('ri', 'i'),
+    'c.addi4spn': ('rri', 'ri'),
+    'c.lwsp': ('rm', 'ri'), 'c.swsp': ('rm', 'ri'),
+    'c.lw': ('rm',), 'c.sw': ('rm',),
+    'c.jr': ('r',), 'c.jalr': ('r',),
+    'c.mv': ('rr',), 'c.add': ('rr',),
+    'c.sub': ('rr',), 'c.xor': ('rr',), 'c.or': ('rr',), 'c.and': ('rr',),
+    'c.beqz': ('ri',), 'c.bnez': ('ri',),
+    'c.j': ('i',), 'c.jal': ('i',),
+}
+
+# Mnemonics whose label operand is PC-relative
+PC_RELATIVE = set(B_TYPE) | {'jal', 'c.j', 'c.jal', 'c.beqz', 'c.bnez'}
 
 
 # ---------------------------------------------------------------------------

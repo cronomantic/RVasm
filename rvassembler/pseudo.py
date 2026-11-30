@@ -24,6 +24,45 @@ def _lo12(x):
     return lo
 
 
+def normalize_li_imm(imm):
+    """
+    Bring a ``li`` immediate into the signed 32-bit range.
+
+    Both signed (-2**31..2**31-1) and unsigned (0..2**32-1) spellings are
+    accepted, so ``li a0, 0xFFFFFFFF`` is the same as ``li a0, -1``.
+    """
+    imm = int(imm)
+    if not (-(1 << 31) <= imm <= 0xFFFFFFFF):
+        raise ValueError(f'li: immediate {imm:#x} does not fit in 32 bits')
+    if imm >= (1 << 31):
+        imm -= 1 << 32
+    return imm
+
+
+def li_sequence(rd, imm, force_long=False):
+    """
+    Return the instruction sequence for ``li rd, imm``.
+
+    The shortest sequence is used unless *force_long* is set, in which case
+    the two-instruction ``lui`` + ``addi`` form is always produced (needed
+    when pass 1 had to reserve 8 bytes because the value was not yet known).
+    """
+    imm = normalize_li_imm(imm)
+    if -2048 <= imm <= 2047 and not force_long:
+        return [('addi', [rd, 0, imm])]
+    hi = _hi20(imm)
+    lo = _lo12(imm)
+    result = [('lui', [rd, hi])]
+    if lo != 0 or force_long:
+        result.append(('addi', [rd, rd, lo]))
+    return result
+
+
+def li_size(imm):
+    """Size in bytes of ``li`` with a known immediate."""
+    return 4 * len(li_sequence(0, imm))
+
+
 def expand_pseudo(mnemonic, operands, pc=0, resolve=None):
     """
     Expand a pseudo-instruction into a list of (mnemonic, operands) pairs.
@@ -165,18 +204,8 @@ def expand_pseudo(mnemonic, operands, pc=0, resolve=None):
     if mn == 'li':
         rd, imm = operands
         if isinstance(imm, str):
-            # Symbol - defer; will be resolved as a single addi with relocation
-            return [('addi', [rd, 0, imm])]
-        imm = int(imm)
-        if -2048 <= imm <= 2047:
-            return [('addi', [rd, 0, imm])]
-        else:
-            hi = _hi20(imm)
-            lo = _lo12(imm)
-            result = [('lui', [rd, hi])]
-            if lo != 0:
-                result.append(('addi', [rd, rd, lo]))
-            return result
+            raise ValueError(f'li: symbol {imm!r} must be resolved before expansion')
+        return li_sequence(rd, imm)
 
     # ------------------------------------------------------------------
     # LA rd, symbol
@@ -301,18 +330,26 @@ def expand_pseudo(mnemonic, operands, pc=0, resolve=None):
     raise ValueError(f'Unknown pseudo-instruction: {mnemonic}')
 
 
+# Accepted operand shapes (see instructions.INSTRUCTION_SIGNATURES)
+PSEUDO_SIGNATURES = {
+    'nop': ('',), 'ret': ('',),
+    **{mn: ('rr',) for mn in ('mv', 'not', 'neg', 'seqz', 'snez', 'sltz', 'sgtz')},
+    **{mn: ('ri',) for mn in ('beqz', 'bnez', 'blez', 'bgez', 'bltz', 'bgtz')},
+    **{mn: ('rri',) for mn in ('bgt', 'ble', 'bgtu', 'bleu')},
+    'j': ('i',), 'jr': ('r',),
+    'call': ('i',), 'tail': ('i',),
+    'li': ('ri',), 'la': ('ri',),
+    'csrr': ('ri',),
+    'csrw': ('ir',), 'csrs': ('ir',), 'csrc': ('ir',),
+    'csrwi': ('ii',), 'csrsi': ('ii',), 'csrci': ('ii',),
+    **{mn: ('r',) for mn in ('rdcycle', 'rdcycleh', 'rdtime', 'rdtimeh',
+                             'rdinstret', 'rdinstreth')},
+}
+
+
 def is_pseudo(mnemonic):
     """Return True if mnemonic is a pseudo-instruction."""
-    PSEUDO_SET = {
-        'nop', 'mv', 'not', 'neg', 'negw',
-        'seqz', 'snez', 'sltz', 'sgtz',
-        'beqz', 'bnez', 'blez', 'bgez', 'bltz', 'bgtz',
-        'bgt', 'ble', 'bgtu', 'bleu',
-        'j', 'jr', 'ret', 'call', 'tail', 'li', 'la',
-        'csrr', 'csrw', 'csrs', 'csrc', 'csrwi', 'csrsi', 'csrci',
-        'rdcycle', 'rdcycleh', 'rdtime', 'rdtimeh', 'rdinstret', 'rdinstreth',
-    }
-    return mnemonic.lower() in PSEUDO_SET
+    return mnemonic.lower() in PSEUDO_SIGNATURES
 
 
 def pseudo_size(mnemonic, operands, resolve=None, pc=0):
@@ -327,10 +364,10 @@ def pseudo_size(mnemonic, operands, resolve=None, pc=0):
     if mn in two_inst:
         if mn == 'li':
             rd, imm = operands
-            if isinstance(imm, int) and -2048 <= imm <= 2047:
-                return 4   # fits in single addi
-            return 8       # lui + addi
-        return 8           # conservatively 8 bytes
+            if isinstance(imm, int) and not isinstance(imm, str):
+                return li_size(imm)
+            return 8       # unknown value: reserve lui + addi
+        return 8
 
     # Single-instruction pseudos (4 bytes)
     return 4
