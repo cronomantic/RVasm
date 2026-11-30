@@ -6,9 +6,8 @@ containing .text, .data, .bss, .rodata sections and symbol/relocation tables.
 """
 
 import struct
-import os
-import tempfile
-from enum import IntEnum
+
+from .output import write_file_safely as _write_file_safely
 
 
 # ---------------------------------------------------------------------------
@@ -66,7 +65,19 @@ R_RISCV_LO12_I   = 27
 R_RISCV_LO12_S   = 28
 R_RISCV_BRANCH   = 16
 R_RISCV_JAL      = 17
+R_RISCV_RVC_BRANCH = 44
+R_RISCV_RVC_JUMP = 45
 R_RISCV_32_PCREL = 57
+
+# Special section indices
+SHN_UNDEF = 0
+SHN_ABS = 0xFFF1
+
+# Pseudo section name used with add_symbol() for absolute symbols
+ABS_SECTION = '*ABS*'
+
+# e_flags (RISC-V): EF_RISCV_RVC = 0x1; float ABI bits 0x6 left 0 (soft-float)
+EF_RISCV_RVC = 0x0001
 
 # ELF header size
 EHDR_SIZE = 52
@@ -76,54 +87,6 @@ SHDR_SIZE = 40
 SYM32_SIZE = 16
 # Relocation entry size (RELA32)
 RELA32_SIZE = 12
-
-
-# ---------------------------------------------------------------------------
-# Safe file writing (atomic writes with error protection)
-# ---------------------------------------------------------------------------
-
-def _write_file_safely(path, data):
-    """
-    Write binary data to a file safely using atomic operations.
-    
-    First writes to a temporary file in the same directory, then atomically
-    renames it to the target path. If any error occurs, the temporary file
-    is cleaned up and the original file remains untouched.
-    
-    :param path: target file path
-    :param data: bytes to write
-    :raises: OSError on write/rename failures
-    """
-    target_dir = os.path.dirname(path) or '.'
-    
-    try:
-        # Create temp file descriptor in the same directory
-        fd, tmp_path = tempfile.mkstemp(dir=target_dir, prefix='.tmp_', suffix='.elf')
-        try:
-            # Write data to temp file
-            with os.fdopen(fd, 'wb') as f:
-                f.write(data)
-            
-            # On success, atomically rename temp -> target
-            # On Windows, need to remove target first if it exists
-            if os.path.exists(path):
-                os.remove(path)
-            os.rename(tmp_path, path)
-        except Exception:
-            # Clean up temp file on any error
-            if os.path.exists(tmp_path):
-                try:
-                    os.close(fd)
-                except (OSError, ValueError):
-                    pass
-                try:
-                    os.remove(tmp_path)
-                except OSError:
-                    pass
-            raise
-    except Exception as e:
-        # Re-raise with more context
-        raise OSError(f'Failed to write {path}: {e}') from e
 
 
 # ---------------------------------------------------------------------------
@@ -140,7 +103,7 @@ def _pack_ehdr(e_shoff, e_shnum, e_shstrndx):
         0,                  # e_entry
         0,                  # e_phoff (no program headers)
         e_shoff,            # e_shoff
-        0x0004,             # e_flags (RVC)
+        EF_RISCV_RVC,       # e_flags: RVC, soft-float ABI
         EHDR_SIZE,          # e_ehsize
         0,                  # e_phentsize
         0,                  # e_phnum
@@ -305,7 +268,12 @@ class ELF32Writer:
 
     def add_symbol(self, name, section=None, value=0, size=0,
                    binding=STB_GLOBAL, sym_type=STT_NOTYPE):
-        """Add a symbol to the symbol table."""
+        """
+        Add a symbol to the symbol table.
+
+        *section* is a section name, ``ABS_SECTION`` for an absolute symbol,
+        or None for an undefined (external) symbol.
+        """
         info = (binding << 4) | sym_type
         name_off = self._strtab.add(name)
         if name in self._sym_map:
@@ -388,6 +356,10 @@ class ELF32Writer:
             shndx_name = sym.get('shndx_name')
             if shndx_name and shndx_name in sec_shndx:
                 sym['shndx'] = sec_shndx[shndx_name]
+            elif shndx_name == ABS_SECTION:
+                sym['shndx'] = SHN_ABS
+            elif shndx_name:
+                raise ValueError(f'symbol {sym["name"]!r} refers to unknown section {shndx_name!r}')
             binding = (sym['info'] >> 4) & 0xF
             if binding == STB_GLOBAL or binding == STB_WEAK:
                 globals_syms.append(sym)
@@ -436,7 +408,12 @@ class ELF32Writer:
             rd = bytearray()
             for rel in self._relocs[sec_name]:
                 sym_name = rel['sym_name']
-                sym_idx = ordered_sym_idx.get(sym_name, 0)
+                if sym_name is None:
+                    sym_idx = 0          # absolute: S = 0, value in the addend
+                elif sym_name in ordered_sym_idx:
+                    sym_idx = ordered_sym_idx[sym_name]
+                else:
+                    raise ValueError(f'relocation against unknown symbol {sym_name!r}')
                 r_info = (sym_idx << 8) | (rel['type'] & 0xFF)
                 rd += _pack_rela32(rel['offset'], r_info, rel['addend'])
             reloc_data[sec_name] = bytes(rd)

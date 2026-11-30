@@ -211,7 +211,7 @@ def expand_pseudo(mnemonic, operands, pc=0, resolve=None):
     # LA rd, symbol
     # auipc rd, %pcrel_hi(symbol) ; addi rd, rd, %pcrel_lo(symbol)
     # ------------------------------------------------------------------
-    if mn == 'la':
+    if mn in ('la', 'lla'):
         rd, sym = operands
         if isinstance(sym, str) and resolve:
             addr = resolve(sym)
@@ -338,7 +338,7 @@ PSEUDO_SIGNATURES = {
     **{mn: ('rri',) for mn in ('bgt', 'ble', 'bgtu', 'bleu')},
     'j': ('i',), 'jr': ('r',),
     'call': ('i',), 'tail': ('i',),
-    'li': ('ri',), 'la': ('ri',),
+    'li': ('ri',), 'la': ('ri',), 'lla': ('ri',),
     'csrr': ('ri',),
     'csrw': ('ir',), 'csrs': ('ir',), 'csrc': ('ir',),
     'csrwi': ('ii',), 'csrsi': ('ii',), 'csrci': ('ii',),
@@ -360,7 +360,7 @@ def pseudo_size(mnemonic, operands, resolve=None, pc=0):
     mn = mnemonic.lower()
 
     # Two-instruction pseudos (8 bytes)
-    two_inst = {'li', 'la', 'call', 'tail'}
+    two_inst = {'li', 'la', 'lla', 'call', 'tail'}
     if mn in two_inst:
         if mn == 'li':
             rd, imm = operands

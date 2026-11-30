@@ -477,13 +477,11 @@ class TestOperandValidation(unittest.TestCase):
         lo = (addi >> 20) - (0x1000 if addi >> 31 else 0)
         self.assertEqual((((lui >> 12) << 12) + lo) & 0xFFFFFFFF, target)
 
-    def test_expressions_are_rejected_not_miscompiled(self):
-        for src in ('addi a0, a0, 4+4', '.equ X, 1\naddi a0, a0, X-1',
-                    '.data\nx: .word x+4'):
-            with self.subTest(src=src):
-                with self.assertRaises(RvAssemblerError) as cm:
-                    assemble(src)
-                self.assertIn('not supported', str(cm.exception))
+    def test_expressions_in_operands(self):
+        self.assertEqual(words(text('addi a0, a0, 4+4')), [0x00850513])
+        self.assertEqual(words(text('.equ X, 1\naddi a0, a0, X-1')), [0x00050513])
+        a = assemble('.data\nx: .word x+4\n', base_address=0x100)
+        self.assertEqual(words(bytes(a._sections['.data'].data)), [0x104])
 
     def test_negative_immediates_still_work(self):
         self.assertEqual(words(text('addi a0, a0, -1')), [0xFFF50513])

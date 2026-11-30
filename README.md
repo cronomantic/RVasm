@@ -8,29 +8,30 @@ A modern, two-pass RISC-V assembler written in Python for assembling RV32IMC (32
 - ✅ **Pseudo-instructions** - `li`, `la`, `mv`, `beqz`, `call`, etc.
 - ✅ **Two-pass assembly** - Forward label resolution and proper PC calculation
 - ✅ **Rich assembler directives** - `.text`, `.data`, `.bss`, `.rodata`, `.global`, `.macro`, `.include`, etc.
-- ✅ **Symbol table** - Local, global, and weak symbols with proper scoping
-- ✅ **Relocation information** - Full ELF32 relocation records for linker compatibility
+- ✅ **Symbol table** - Local, global, weak and external symbols, `.type`/`.size`
+- ✅ **Relocation information** - ELF32 relocations (`call`, `la`, `%hi`/`%lo`, `%pcrel_hi`/`%pcrel_lo`, branches, `.word`) so objects link with GNU ld / lld against other objects
+- ✅ **Expressions** - GNU as operators and precedence, `.` (location counter), label differences
 - ✅ **Multiple output formats**:
   - Binary (flat image)
   - ELF32 relocatable object files (`.o`)
   - Verilog MEM hex format (`$readmemh`)
   - Verilog MEM binary format (`$readmemb`)
   - Intel HEX (for EEPROM programming)
-- ✅ **RISC-V address operators** - `%hi()` and `%lo()` for loading 32-bit addresses
-- ✅ **Macros and conditional assembly** - `.macro`/`.endm` and `.ifdef`/`.ifndef`/`.endif`
+- ✅ **RISC-V address operators** - `%hi()`, `%lo()`, `%pcrel_hi()` and `%pcrel_lo()`
+- ✅ **Macros, repetition and conditional assembly** - `.macro` (nested, `\@`, defaults), `.rept`/`.irp`/`.irpc`, `.if`/`.ifdef`/`.ifeq`/… with `.elseif`/`.else`
 - ✅ **Error handling** - Clear error messages with file and line number information
 - ✅ **Atomic file writes** - Safe writing with rollback on errors
 
 ## Installation
 
 ### Requirements
-- Python 3.6+
+- Python 3.8+ (no third-party dependencies)
 
 ### From source
 ```bash
 git clone https://github.com/cronomantic/RVasm.git
 cd RVasm
-python -m rvassembler
+python -m rvassembler --help
 ```
 
 ## Quick Start
@@ -38,15 +39,21 @@ python -m rvassembler
 ### Basic Usage
 
 ```bash
-# Assemble to binary
-python rvasm.py input.s -o output.bin
+# Assemble to an ELF object file (default): writes input.o
+python rvasm.py input.s
 
-# Assemble to ELF object file
-python rvasm.py input.s -o output.o
+# Flat binary for a ROM at 0x80000000: writes output.bin
+python rvasm.py --binary --base-address 0x80000000 input.s -o output.bin
 
-# Assemble to Verilog memory format
-python rvasm.py input.s -o output.mem
+# Several formats: -o is then a base name (prog.bin, prog.mem, prog.hex)
+python rvasm.py --binary --memh --hex input.s -o prog
+
+# Every format, plus the section layout and symbol table
+python rvasm.py --all -v input.s
 ```
+
+`python -m rvassembler` accepts the same options as `rvasm.py`.
+Use `-I DIR` to add directories to the `.include`/`.incbin` search path.
 
 ### Python API
 
@@ -164,7 +171,8 @@ Convenient short-hands that expand to real instructions:
 ```asm
 nop                   # No operation (addi x0, x0, 0)
 li    x1, 0x12345678  # Load immediate (large values use lui + addi)
-la    x1, symbol      # Load address
+la    x1, symbol      # Load address (auipc + addi, PC-relative)
+lla   x1, symbol      # Same as la
 mv    x1, x2          # Move register (addi x1, x2, 0)
 
 beqz  x1, label       # Branch if equal to zero
@@ -185,8 +193,8 @@ sgtz  x1, x2
 j     label           # Jump (jal x0, label)
 jr    x1              # Jump register (jalr x0, 0(x1))
 ret                   # Return (jalr x0, 0(x1))
-call  symbol          # Call subroutine (jal x1, symbol)
-tail  symbol          # Tail call (jalr x0, symbol)
+call  symbol          # Call subroutine (auipc ra + jalr ra)
+tail  symbol          # Tail call (auipc t1 + jalr zero)
 ```
 
 ### Address Operators
@@ -218,7 +226,7 @@ lw    x2, 0(x1)               # Load from symbol
 .2byte  0x1234    # 2-byte value(s)
 .4byte  0x12345678 # 4-byte value(s)
 .word   42        # Same as .4byte
-.dword  0x123456789ABCDEF0 # 8-byte value (truncated to 32-bit)
+.dword  0x123456789ABCDEF0 # 8-byte value(s)
 
 .ascii  "hello"   # String without null terminator
 .asciz  "hello"   # String with null terminator
@@ -240,15 +248,19 @@ lw    x2, 0(x1)               # Load from symbol
 .globl  main      # Same as .global
 .weak   symbol    # Declare weak symbol
 .local  symbol    # Declare local symbol
+.extern symbol    # Symbol defined in another object (see below)
+.type   main, @function  # Symbol type in the ELF symbol table
+.size   main, . - main   # Symbol size
 
 # Equivalences
-.equ    CONST, 42 # Define constant (alias for symbol)
-.set    CONST, 42 # Same as .equ
-.equiv  CONST, 42 # Same as .equ
+.equ    CONST, 42 # Define a symbol (any expression)
+.set    CONST, 42 # Same as .equ (may be redefined)
+CONST = 42        # Same as .set
+.equiv  CONST, 42 # Like .equ, but an error if already defined
 
 # Organization
 .org    0x100     # Advance to offset 0x100 from the start of the current section
-.section .text    # Switch to named section
+.section .text.init, "ax", @progbits  # Switch to (or create) a named section
 
 # Misc
 .include "file.s" # Include another assembly file
@@ -257,20 +269,84 @@ lw    x2, 0(x1)               # Load from symbol
 .endm             # End macro
 .rept   count     # Repeat block
 .endr             # End repeat
+.irp    reg, a0, a1, a2   # Repeat with \reg = a0, a1, a2
+.irpc   c, abc            # Repeat with \c = a, b, c
 .if     condition # Conditional assembly
 .ifdef  SYMBOL
 .ifndef SYMBOL
+.ifeq / .ifne / .ifgt / .ifge / .iflt / .ifle  expression
+.ifb / .ifnb  \arg             # Blank / non-blank macro argument
+.ifc / .ifnc  \arg, string     # String comparison
 .elseif condition
 .else
 .endif
 ```
 
-`.if` accepts a single number or `.equ` symbol. `.ifdef`/`.ifndef` only see
-symbols defined *before* that line (as in GNU as).
+Conditions are evaluated with the symbols defined *before* that line (as in
+GNU as); `.ifdef`/`.ifndef` likewise only see earlier definitions.
 
 Directive arguments that determine sizes (`.space`, `.fill`, `.align`,
-`.balign`, `.org`, `.comm`) must be numbers or symbols defined with `.equ`
-earlier in the source.
+`.balign`, `.org`, `.comm`, `.rept`) must be constant expressions: numbers,
+symbols defined with `.equ` earlier in the source, or differences of labels
+in the same section.
+
+### Expressions
+
+Operands and directive arguments accept expressions with the GNU as
+operators and precedence (lowest to highest):
+
+| Operators                         | Notes                          |
+|-----------------------------------|--------------------------------|
+| `\|\|`                              | logical or (1/0)               |
+| `&&`                              | logical and (1/0)              |
+| `==` `!=` `<>` `<` `<=` `>` `>=`  | comparisons (-1 true, 0 false) |
+| `+` `-`                           |                                |
+| `\|` `^` `&`                       | bitwise                        |
+| `*` `/` `%` `<<` `>>`             | `/` and `%` truncate toward 0  |
+
+Unary operators: `-`, `+`, `~`, `!`. Operands can be numbers (`42`, `0x2A`,
+`0b101010`, `052`), character constants (`'A'`), symbols, and `.` (the
+current location). `label + 4`, `label - 4` and `end - start` (same section)
+can be used anywhere; other operations on a label use its final address and
+are only allowed for the flat output formats.
+
+### Macros
+
+```asm
+.macro push reg, size=4
+    addi  sp, sp, -\size
+    sw    \reg, 0(sp)
+.endm
+
+.macro pop reg
+    lw    \reg, 0(sp)
+    addi  sp, sp, 4
+.endm
+
+    push  ra
+    pop   ra
+```
+
+Inside a macro, `\param` is replaced by the argument (or its default),
+`\()` separates a parameter from text that follows it, and `\@` is a number
+unique to each expansion (useful for local labels: `loop\@:`). Arguments can
+also be passed by name (`push reg=a0`). `.exitm` leaves the macro early and
+`.purgem name` deletes it. Macros can call other macros and contain
+`.rept`/`.irp` blocks.
+
+### External symbols and linking
+
+A symbol that is used but not defined must be declared with `.extern`,
+`.global` or `.weak`; otherwise it is reported as an undefined symbol. The ELF
+object then contains relocations for it, so it can be linked (for example
+with `riscv64-unknown-elf-ld` or `ld.lld`) with the objects that define it.
+Flat outputs (binary, MEM, Intel HEX) need every symbol defined, so they are
+refused when external symbols are referenced.
+
+References between sections (`la`, `call`, `%hi`/`%lo`, `.word label`, branches
+to another section) are also emitted as relocations, so the linker can place
+the sections anywhere. The ELF object declares the soft-float ABI with the
+RVC flag.
 
 ### Memory layout
 
@@ -348,12 +424,12 @@ done:
     ret
 ```
 
-### Comments
+### Comments and statement separator
 
 ```asm
 # This is a comment
 add x1, x2, x3  # Inline comment
-; This is also a comment (semicolon style)
+addi a0, a0, 1; addi a1, a1, 1   # ';' separates statements (as in GNU as for RISC-V)
 ```
 
 ## Output Formats
@@ -373,8 +449,8 @@ asm.write_elf('output.o')
 ### Verilog MEM Hex
 Verilog-compatible hexadecimal format for `$readmemh`. Each line is a 32-bit word or byte.
 ```bash
-asm.write_memh('output.mem')      # 32-bit words (default)
-asm.write_memh('output.mem', False)  # Bytes
+asm.write_memh('output.mem')               # 32-bit words (default)
+asm.write_memh('output.mem', words=False)  # Bytes
 ```
 
 ### Verilog MEM Binary
@@ -394,9 +470,9 @@ asm.write_ihex('program.hex')
 The assembler provides clear error messages:
 
 ```
-program.s:10: Undefined symbol: main
-program.s:15: Immediate out of range: 4096 (max 2047 for addi)
-program.s:20: Invalid operand count for instruction add
+program.s:10: jal: Undefined symbol: main
+program.s:15: addi value 4096 out of range [-2048, 2047] for 12-bit field
+program.s:20: add: invalid operands (register, register); expected (register, register, register)
 ```
 
 ## License
@@ -408,16 +484,37 @@ MIT License - See LICENSE file for details
 See the `tests/samples/` directory for example programs:
 - `minimal.s` - Minimal working program
 - `hello.s` - Feature demonstration
+- `layout.s` - Sections, pseudo-instructions and RVC; `layout.expected.bin` is
+  the image LLVM produces for it at 0x80000000
 
 ## Contributing
 
 Contributions are welcome! Please ensure all tests pass:
 
 ```bash
-python -m unittest tests.test_assembler
+python -m unittest discover -s tests
 ```
 
+The encodings are checked against tables generated with LLVM; if `llvm-mc`
+and `ld.lld` are installed, extra tests compare against them directly.
+
 ## Changelog
+
+### Version 1.1.0
+- Fixed: stores (`sb`/`sh`/`sw`/`c.sw`) swapped their registers; several RVC
+  encodings (`c.j`, `c.jal`, `c.beqz`, `c.bnez`, `c.lw`, `c.sw`, `c.lui`) were wrong
+- Fixed: all sections started at address 0 and overlapped; they are now laid
+  out from the base address
+- Fixed: labels could move between passes (`li`, `.space` with `.equ`, `.asciz`
+  with several strings, `.ifdef`)
+- Fixed: ELF `e_flags` declared the double-float ABI, which prevented linking
+- Registers are validated against immediates; comment characters in strings;
+  macro parameters only replaced as whole words
+- New: expressions, ELF relocations and external symbols, `.rept`/`.irp`/`.irpc`,
+  nested macros, `\@`, `.extern`, `.type`/`.size`, `.ifeq` and friends,
+  `%pcrel_hi`/`%pcrel_lo`, `lla`, `;` as statement separator, nop padding
+  for `.align` in code, `python -m rvassembler`, `-I`
+- Removed the unused PLY dependency
 
 ### Version 1.0.0
 - Initial release

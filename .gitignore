@@ -4,10 +4,6 @@ __pycache__/
 *$py.class
 *.pyo
 
-# PLY generated files
-parser.out
-parsetab.py
-
 # Distribution / packaging
 dist/
 build/
