@@ -17,55 +17,32 @@ import tempfile
 # Safe file writing (atomic writes with error protection)
 # ---------------------------------------------------------------------------
 
-def _write_file_safely(path, data, is_binary=True):
+def write_file_safely(path, data, is_binary=True):
     """
-    Write data to a file safely using atomic operations.
-    
-    First writes to a temporary file in the same directory, then atomically
-    renames it to the target path. If any error occurs, the temporary file
-    is cleaned up and the original file remains untouched.
-    
-    :param path: target file path
-    :param data: bytes or string to write
-    :param is_binary: True for binary mode, False for text mode
-    :raises: any exceptions from file operations
+    Write *data* (bytes, or str when *is_binary* is False) to *path* atomically.
+
+    The data is written to a temporary file in the same directory which then
+    replaces the target with ``os.replace`` (atomic on POSIX and Windows), so
+    an existing file is never left half-written.
     """
-    # Create temporary file in the same directory to ensure same filesystem
-    # (important for atomic rename on all platforms)
     target_dir = os.path.dirname(path) or '.'
-    
+    fd, tmp_path = tempfile.mkstemp(dir=target_dir, prefix='.tmp_', suffix='.out')
     try:
-        # Create temp file descriptor
-        fd, tmp_path = tempfile.mkstemp(dir=target_dir, prefix='.tmp_', suffix='.out')
+        mode = 'wb' if is_binary else 'w'
+        with os.fdopen(fd, mode) as f:
+            f.write(data)
+        os.replace(tmp_path, path)
+    except BaseException as e:
         try:
-            # Write data to temp file
-            if is_binary:
-                with os.fdopen(fd, 'wb') as f:
-                    f.write(data)
-            else:
-                with os.fdopen(fd, 'w') as f:
-                    f.write(data)
-            
-            # On success, atomically rename temp -> target
-            # On Windows, need to remove target first if it exists
-            if os.path.exists(path):
-                os.remove(path)
-            os.rename(tmp_path, path)
-        except Exception:
-            # Clean up temp file on any error
-            if os.path.exists(tmp_path):
-                try:
-                    os.close(fd)
-                except (OSError, ValueError):
-                    pass
-                try:
-                    os.remove(tmp_path)
-                except OSError:
-                    pass
-            raise
-    except Exception as e:
-        # Re-raise with more context
-        raise OSError(f'Failed to write {path}: {e}') from e
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        if isinstance(e, Exception):
+            raise OSError(f'Failed to write {path}: {e}') from e
+        raise
+
+
+_write_file_safely = write_file_safely
 
 
 # ---------------------------------------------------------------------------
@@ -85,6 +62,12 @@ def write_binary(sections, path, base_address=0):
     if not sections:
         _write_file_safely(path, b'', is_binary=True)
         return
+
+    start = min(addr for addr, _ in sections)
+    if start < base_address:
+        raise ValueError(
+            f'Section at 0x{start:08X} is below base address 0x{base_address:08X}'
+        )
 
     # Find span
     end = max(addr + len(data) for addr, data in sections)
